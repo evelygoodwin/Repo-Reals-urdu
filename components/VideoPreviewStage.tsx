@@ -13,7 +13,7 @@ import {
   Maximize2,
   Minimize2,
 } from 'lucide-react';
-import { RepoVideoProject } from '@/lib/video-types';
+import { RepoVideoProject, VideoThemeId } from '@/lib/video-types';
 import {
   LoadedMedia,
   TimelinePlan,
@@ -35,6 +35,7 @@ interface VideoPreviewStageProps {
   exportProgress: number;
   exportStageLabel: string;
   channelName: string;
+  themeId: VideoThemeId;
   hasAllAudio: boolean;
   mediaVersion: number;
   onTogglePlay: () => void;
@@ -57,6 +58,7 @@ export function VideoPreviewStage({
   exportProgress,
   exportStageLabel,
   channelName,
+  themeId,
   hasAllAudio,
   mediaVersion,
   onTogglePlay,
@@ -93,8 +95,8 @@ export function VideoPreviewStage({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    renderVideoFrame(ctx, project, timeline, currentFrame, channelName, mediaRef.current);
-  }, [project, timeline, currentFrame, channelName, mediaRef, mediaVersion, fontsLoadedTick]);
+    renderVideoFrame(ctx, project, timeline, currentFrame, channelName, mediaRef.current, themeId);
+  }, [project, timeline, currentFrame, channelName, themeId, mediaRef, mediaVersion, fontsLoadedTick]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -190,18 +192,14 @@ export function VideoPreviewStage({
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
 
-          {(isGeneratingAudio || isExporting) && (
+          {isGeneratingAudio && (
             <div className="absolute inset-0 bg-slate-950/85 flex flex-col items-center justify-center px-6 text-center gap-3">
               <Loader2 className="w-8 h-8 text-teal-400 animate-spin" />
               <p className="text-sm font-semibold text-slate-100">
-                {isExporting
-                  ? exportStageLabel || `Rendering 1080x1920 Video (${Math.round(exportProgress * 100)}%)`
-                  : audioProgressLabel || 'Synthesizing Urdu Voiceover...'}
+                {audioProgressLabel || 'Synthesizing Urdu Voiceover...'}
               </p>
               <p className="text-xs text-slate-400 max-w-xs">
-                {isExporting
-                  ? `Saving MP4 to out/repo-research/${project.meta.topicName}/video.mp4`
-                  : `Saving WAV + voice.mp3 to out/repo-research/${project.meta.topicName}/`}
+                {`Saving WAV + voice.mp3 to out/repo-research/${project.meta.topicName}/`}
               </p>
             </div>
           )}

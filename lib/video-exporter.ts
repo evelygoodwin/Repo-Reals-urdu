@@ -90,7 +90,8 @@ export async function renderOfflineMasterAudioWav(
 export async function encodeFramesToIvfBlob(
   totalFrames: number,
   renderFrame: (ctx: CanvasRenderingContext2D, frame: number) => void,
-  onProgress: (ratio: number) => void
+  onProgress: (ratio: number, renderedFrame: number, totalFrames: number) => void,
+  signal?: AbortSignal
 ): Promise<Blob | null> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
@@ -101,7 +102,7 @@ export async function encodeFramesToIvfBlob(
       codec: 'vp8',
       width: VIDEO_WIDTH,
       height: VIDEO_HEIGHT,
-      bitrate: 3_000_000,
+      bitrate: 14_000_000,
       framerate: FPS,
     });
     if (!support.supported) {
@@ -144,35 +145,44 @@ export async function encodeFramesToIvfBlob(
     codec: 'vp8',
     width: VIDEO_WIDTH,
     height: VIDEO_HEIGHT,
-    bitrate: 3_000_000,
+    bitrate: 14_000_000,
     framerate: FPS,
+    latencyMode: 'quality',
   });
 
   const frameDurationUs = Math.round(1_000_000 / FPS);
 
-  for (let frame = 0; frame < totalFrames; frame++) {
-    if (encoderErr) throw encoderErr;
+  try {
+    for (let frame = 0; frame < totalFrames; frame++) {
+      if (signal?.aborted) {
+        throw new DOMException('Render cancelled by user', 'AbortError');
+      }
+      if (encoderErr) throw encoderErr;
 
-    renderFrame(ctx, frame);
-    const vf = new VideoFrame(canvas, {
-      timestamp: Math.round((frame * 1_000_000) / FPS),
-      duration: frameDurationUs,
-    });
-    encoder.encode(vf, { keyFrame: frame % (FPS * 2) === 0 });
-    vf.close();
+      renderFrame(ctx, frame);
+      const vf = new VideoFrame(canvas, {
+        timestamp: Math.round((frame * 1_000_000) / FPS),
+        duration: frameDurationUs,
+      });
+      encoder.encode(vf, { keyFrame: frame % (FPS * 2) === 0 });
+      vf.close();
 
-    if (encoder.encodeQueueSize > 12) {
-      await encoder.flush();
+      if (encoder.encodeQueueSize > 12) {
+        await encoder.flush();
+      }
+      if (frame % 12 === 0 || frame === totalFrames - 1) {
+        onProgress((frame + 1) / Math.max(1, totalFrames), frame + 1, totalFrames);
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
-    if (frame % 15 === 0 || frame === totalFrames - 1) {
-      onProgress((frame + 1) / Math.max(1, totalFrames));
-      await new Promise((r) => setTimeout(r, 0));
+
+    await encoder.flush();
+    if (encoderErr) throw encoderErr;
+  } finally {
+    if (encoder.state !== 'closed') {
+      encoder.close();
     }
   }
-
-  await encoder.flush();
-  encoder.close();
-  if (encoderErr) throw encoderErr;
 
   // 32-byte IVF file header (DKIF / VP80)
   const fileHeader = new ArrayBuffer(32);

@@ -43,17 +43,30 @@ export async function GET(req: NextRequest) {
       );
 
       let cachedScenes: string[] = [];
+      let pitchSemitones = 0;
       const audioDir = path.join(topicDir, 'audio');
       try {
         const entries = await fs.readdir(audioDir);
         const hasLegacyBatch = entries.includes('master_full.wav');
         if (!hasLegacyBatch) {
           cachedScenes = entries
-            .filter((e) => e.endsWith('.wav') && e !== 'master_full.wav')
+            .filter((e) => e.endsWith('.wav') && e !== 'master_full.wav' && !e.endsWith('_raw.wav'))
             .map((e) => e.replace(/\.wav$/, ''));
         }
       } catch {
         cachedScenes = [];
+      }
+
+      if (cachedScenes.length > 0) {
+        try {
+          const pitchRaw = await fs.readFile(path.join(audioDir, 'pitch.json'), 'utf8');
+          const parsedPitch = JSON.parse(pitchRaw) as { pitchSemitones?: number };
+          if (typeof parsedPitch.pitchSemitones === 'number' && Number.isFinite(parsedPitch.pitchSemitones)) {
+            pitchSemitones = parsedPitch.pitchSemitones;
+          }
+        } catch {
+          pitchSemitones = 0;
+        }
       }
 
       let captionTimings: Record<string, Array<{ startSec: number; endSec: number }>> | null = null;
@@ -73,6 +86,7 @@ export async function GET(req: NextRequest) {
         topicName,
         files,
         cachedScenes,
+        pitchSemitones,
         captionTimings,
       });
     }
@@ -99,15 +113,42 @@ export async function GET(req: NextRequest) {
     const buf = await fs.readFile(resolved);
     const ext = path.extname(resolved).toLowerCase();
     const contentType = CONTENT_TYPES[ext] || 'application/octet-stream';
+    const forceDownload = req.nextUrl.searchParams.get('download') === '1';
+    const rangeHeader = req.headers.get('range');
+
+    const baseHeaders: Record<string, string> = {
+      'Content-Type': contentType,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      ...(forceDownload
+        ? { 'Content-Disposition': `attachment; filename="${topicName}-${path.basename(resolved)}"` }
+        : {}),
+    };
+
+    if (rangeHeader && buf.length > 0) {
+      const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (match) {
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(buf.length - 1, Number(match[2])) : buf.length - 1;
+        if (start >= 0 && start < buf.length && end >= start) {
+          const slice = buf.subarray(start, end + 1);
+          return new NextResponse(slice, {
+            status: 206,
+            headers: {
+              ...baseHeaders,
+              'Content-Range': `bytes ${start}-${end}/${buf.length}`,
+              'Content-Length': String(slice.length),
+            },
+          });
+        }
+      }
+    }
 
     return new NextResponse(buf, {
       status: 200,
       headers: {
-        'Content-Type': contentType,
-        'Cache-Control': 'no-store',
-        ...(ext === '.mp4' || ext === '.mp3'
-          ? { 'Content-Disposition': `attachment; filename="${topicName}-${path.basename(resolved)}"` }
-          : {}),
+        ...baseHeaders,
+        'Content-Length': String(buf.length),
       },
     });
   } catch (err) {

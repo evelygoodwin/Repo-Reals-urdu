@@ -2,6 +2,8 @@ export type SfxName = 'mallet' | 'pop' | 'tick' | 'ding' | 'chime';
 
 export type VoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 
+export type VideoThemeId = 'studio' | 'minimalist' | 'cyberpunk' | 'soft';
+
 export interface RepoFact {
   fact: string;
   detail: string;

@@ -12,15 +12,17 @@ import {
   GitFork,
   Loader2,
   Mic,
+  Palette,
   Play,
   RefreshCw,
   Search,
+  Sliders,
   Star,
   Terminal,
   Volume2,
 } from 'lucide-react';
 import { FPS, SENDCMS_PROJECT } from '@/lib/sendcms-preset';
-import { RepoVideoProject, VoiceName } from '@/lib/video-types';
+import { RepoVideoProject, VideoThemeId, VoiceName } from '@/lib/video-types';
 import {
   LoadedMedia,
   VIDEO_HEIGHT,
@@ -33,6 +35,7 @@ import {
   encodeFramesToIvfBlob,
   renderOfflineMasterAudioWav,
 } from '@/lib/video-exporter';
+import { ExportModal, ExportModalState } from './ExportModal';
 import { VideoPreviewStage } from './VideoPreviewStage';
 
 type WorkspaceTab = 'preview' | 'script' | 'facts' | 'setup';
@@ -45,6 +48,25 @@ const VOICES: Array<{ id: VoiceName; tone: string }> = [
   { id: 'Zephyr', tone: 'Warm' },
 ];
 
+const STYLE_THEMES: Array<{
+  id: VideoThemeId;
+  label: string;
+  desc: string;
+  swatches: [string, string];
+}> = [
+  { id: 'studio', label: 'Studio Dark', desc: 'Teal & Deep Navy', swatches: ['#060b14', '#2dd4bf'] },
+  { id: 'minimalist', label: 'Minimalist', desc: 'Clean Paper & Slate', swatches: ['#f8fafc', '#0f172a'] },
+  { id: 'cyberpunk', label: 'Cyberpunk', desc: 'Neon Magenta & Cyan', swatches: ['#070312', '#e879f9'] },
+  { id: 'soft', label: 'Soft Pastel', desc: 'Warm Peach & Indigo', swatches: ['#fbf6f0', '#e07a5f'] },
+];
+
+function formatPitchLabel(semitones: number): string {
+  if (Math.abs(semitones) < 0.05) return '0.0 st · Natural';
+  const sign = semitones > 0 ? '+' : '';
+  const tone = semitones > 0 ? 'Higher' : 'Deeper';
+  return `${sign}${semitones.toFixed(1)} st · ${tone}`;
+}
+
 export function StudioWorkspace() {
   const [project, setProject] = useState<RepoVideoProject>(SENDCMS_PROJECT);
   const [repoInput, setRepoInput] = useState('https://github.com/DashingMZA/sendcms');
@@ -54,6 +76,9 @@ export function StudioWorkspace() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('script');
   const [channelName, setChannelName] = useState('SENDCMS REEL');
   const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
+  const [pitchSemitones, setPitchSemitones] = useState<number>(0);
+  const [appliedPitch, setAppliedPitch] = useState<number>(0);
+  const [themeId, setThemeId] = useState<VideoThemeId>('studio');
 
   // Audio cache per scene index
   const [sceneAudioBase64, setSceneAudioBase64] = useState<Record<number, string>>({});
@@ -77,6 +102,8 @@ export function StudioWorkspace() {
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStageLabel, setExportStageLabel] = useState('');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [exportModal, setExportModal] = useState<ExportModalState>({ open: false });
+  const exportAbortRef = useRef<AbortController | null>(null);
   const [savedOutFiles, setSavedOutFiles] = useState<
     Array<{ name: string; exists: boolean; sizeBytes: number }>
   >([]);
@@ -162,6 +189,10 @@ export function StudioWorkspace() {
           audioBuffersRef.current = { ...audioBuffersRef.current, ...loadedBuffers };
           setSceneAudioBase64((prev) => ({ ...loadedBase64, ...prev }));
           setSceneAudioDurations((prev) => ({ ...loadedDurations, ...prev }));
+          if (typeof data.pitchSemitones === 'number' && Number.isFinite(data.pitchSemitones)) {
+            setPitchSemitones(data.pitchSemitones);
+            setAppliedPitch(data.pitchSemitones);
+          }
         }
       })
       .catch(() => undefined);
@@ -273,6 +304,7 @@ export function StudioWorkspace() {
               text: scene.narration,
               caption: scene.caption,
               voiceName: targetVoice,
+              pitchSemitones,
               topicName: project.meta.topicName,
               sceneId: scene.id,
               force,
@@ -304,6 +336,7 @@ export function StudioWorkspace() {
         audioBuffersRef.current = buffers;
         setSceneAudioBase64(newBase64);
         setSceneAudioDurations(newDurations);
+        setAppliedPitch(pitchSemitones);
 
         const allReady = project.scenes.every((_, i) => Boolean(newBase64[i]));
         if (allReady) {
@@ -327,6 +360,107 @@ export function StudioWorkspace() {
         return { buffers, timingsBySceneId };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Voice synthesis failed';
+        setTtsError(msg);
+        return null;
+      } finally {
+        setIsGeneratingAudio(false);
+        setAudioProgressLabel('');
+      }
+    },
+    [
+      ensureAudioContext,
+      pitchSemitones,
+      project.meta.topicName,
+      project.scenes,
+      refreshOutFiles,
+      sceneAudioBase64,
+      sceneAudioDurations,
+      voiceName,
+    ]
+  );
+
+  const applyPitchToCachedScenes = useCallback(
+    async (
+      targetPitch: number,
+      indicesToProcess?: number[]
+    ): Promise<Record<number, AudioBuffer> | null> => {
+      const cachedIndices =
+        indicesToProcess ??
+        project.scenes
+          .map((_, i) => i)
+          .filter((i) => Boolean(audioBuffersRef.current[i] || sceneAudioBase64[i]));
+
+      if (cachedIndices.length === 0) {
+        setAppliedPitch(targetPitch);
+        return audioBuffersRef.current;
+      }
+
+      const ctx = ensureAudioContext();
+      setIsGeneratingAudio(true);
+      setTtsError(null);
+
+      const newBase64: Record<number, string> = { ...sceneAudioBase64 };
+      const newDurations: Record<number, number> = { ...sceneAudioDurations };
+      const buffers: Record<number, AudioBuffer> = { ...audioBuffersRef.current };
+
+      try {
+        for (let step = 0; step < cachedIndices.length; step++) {
+          const idx = cachedIndices[step];
+          const scene = project.scenes[idx];
+          if (!scene) continue;
+          setAudioProgressLabel(
+            `Adjusting voice pitch (${formatPitchLabel(targetPitch)}) · ${step + 1}/${cachedIndices.length}...`
+          );
+
+          const res = await fetch('/api/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              pitchOnly: true,
+              pitchSemitones: targetPitch,
+              voiceName,
+              topicName: project.meta.topicName,
+              sceneId: scene.id,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.audioBase64) {
+            throw new Error(data.error || `Failed to pitch-shift scene ${idx + 1}`);
+          }
+
+          const decoded = await decodeWavBase64(ctx, data.audioBase64);
+          newBase64[idx] = data.audioBase64;
+          newDurations[idx] = decoded.duration;
+          buffers[idx] = decoded;
+        }
+
+        audioBuffersRef.current = buffers;
+        setSceneAudioBase64(newBase64);
+        setSceneAudioDurations(newDurations);
+        setAppliedPitch(targetPitch);
+
+        const allReady = project.scenes.every((_, i) => Boolean(newBase64[i]));
+        if (allReady) {
+          setAudioProgressLabel(`Updating voice.mp3 in out/repo-research/${project.meta.topicName}/...`);
+          const saveRes = await fetch('/api/out/save-voice', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              topicName: project.meta.topicName,
+              scenes: project.scenes.map((s, i) => ({
+                id: s.id,
+                audioBase64: newBase64[i],
+              })),
+            }),
+          });
+          if (saveRes.ok) {
+            await refreshOutFiles(project.meta.topicName);
+          }
+        }
+
+        return buffers;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Pitch adjustment failed';
         setTtsError(msg);
         return null;
       } finally {
@@ -452,16 +586,22 @@ export function StudioWorkspace() {
       .map((_, i) => i)
       .filter((i) => !audioBuffersRef.current[i]);
 
+    let updatedProject = project;
     let updatedTimeline = timeline;
+    const durMap: Record<number, number> = {};
+    for (let i = 0; i < project.scenes.length; i++) {
+      const buf = audioBuffersRef.current[i];
+      if (buf) durMap[i] = buf.duration;
+    }
+
     if (missing.length > 0 && !ttsError) {
       const synthResult = await synthesizeScenes(missing);
       if (synthResult) {
-        const durMap: Record<number, number> = {};
         for (let i = 0; i < project.scenes.length; i++) {
           const buf = synthResult.buffers[i] ?? audioBuffersRef.current[i];
           if (buf) durMap[i] = buf.duration;
         }
-        const updatedProject = {
+        updatedProject = {
           ...project,
           scenes: project.scenes.map((s) =>
             synthResult.timingsBySceneId[s.id]
@@ -469,6 +609,19 @@ export function StudioWorkspace() {
               : s
           ),
         };
+        updatedTimeline = computeTimeline(updatedProject, durMap);
+      }
+    }
+
+    const existingForPitch = project.scenes
+      .map((_, i) => i)
+      .filter((i) => Boolean(audioBuffersRef.current[i]) && !missing.includes(i));
+    if (existingForPitch.length > 0 && Math.abs(pitchSemitones - appliedPitch) >= 0.05) {
+      const pitchedBuffers = await applyPitchToCachedScenes(pitchSemitones, existingForPitch);
+      if (pitchedBuffers) {
+        for (let i = 0; i < project.scenes.length; i++) {
+          if (pitchedBuffers[i]) durMap[i] = pitchedBuffers[i].duration;
+        }
         updatedTimeline = computeTimeline(updatedProject, durMap);
       }
     }
@@ -621,10 +774,15 @@ export function StudioWorkspace() {
 
     let activeProject = project;
     let activeTimeline = timeline;
+    const durMap: Record<number, number> = {};
+    for (let i = 0; i < project.scenes.length; i++) {
+      const buf = audioBuffersRef.current[i];
+      if (buf) durMap[i] = buf.duration;
+    }
+
     if (missing.length > 0 && !ttsError) {
       const synthResult = await synthesizeScenes(missing);
       if (synthResult) {
-        const durMap: Record<number, number> = {};
         for (let i = 0; i < project.scenes.length; i++) {
           const buf = synthResult.buffers[i] ?? audioBuffersRef.current[i];
           if (buf) durMap[i] = buf.duration;
@@ -642,9 +800,32 @@ export function StudioWorkspace() {
       // If TTS returned quota error, continue exporting visual + SFX video instead of blocking
     }
 
+    const existingForPitch = project.scenes
+      .map((_, i) => i)
+      .filter((i) => Boolean(audioBuffersRef.current[i]) && !missing.includes(i));
+    if (existingForPitch.length > 0 && Math.abs(pitchSemitones - appliedPitch) >= 0.05) {
+      const pitchedBuffers = await applyPitchToCachedScenes(pitchSemitones, existingForPitch);
+      if (pitchedBuffers) {
+        for (let i = 0; i < project.scenes.length; i++) {
+          if (pitchedBuffers[i]) durMap[i] = pitchedBuffers[i].duration;
+        }
+        activeTimeline = computeTimeline(activeProject, durMap);
+      }
+    }
+
+    const abortController = new AbortController();
+    exportAbortRef.current = abortController;
+    const { signal } = abortController;
+
     setIsExporting(true);
     setExportProgress(0);
     setExportStageLabel('Mixing sample-exact master audio...');
+    setExportModal({
+      open: true,
+      status: 'rendering',
+      progress: 0.02,
+      stageLabel: 'Mixing sample-exact master audio...',
+    });
 
     try {
       // 1. Render sample-exact stereo audio track offline (immune to CPU/tab frame drift)
@@ -652,18 +833,37 @@ export function StudioWorkspace() {
         activeTimeline,
         audioBuffersRef.current
       );
+      if (signal.aborted) {
+        throw new DOMException('Render cancelled by user', 'AbortError');
+      }
 
-      // 2. Render video frames deterministically via WebCodecs VideoEncoder (exact 30fps CFR)
-      setExportStageLabel('Rendering 1080x1920 frames (0%)');
+      // 2. Render video frames deterministically via WebCodecs VideoEncoder (100% HD 14Mbps -> FFmpeg CRF 15)
       let videoExt: 'ivf' | 'webm' = 'ivf';
       let videoBlob = await encodeFramesToIvfBlob(
         activeTimeline.totalFrames,
         (ctx, frame) =>
-          renderVideoFrame(ctx, activeProject, activeTimeline, frame, channelName, mediaRef.current),
-        (ratio) => {
-          setExportProgress(ratio);
-          setExportStageLabel(`Encoding 1080x1920 frames (${Math.round(ratio * 100)}%)`);
-        }
+          renderVideoFrame(
+            ctx,
+            activeProject,
+            activeTimeline,
+            frame,
+            channelName,
+            mediaRef.current,
+            themeId
+          ),
+        (ratio, renderedFrame, totalFrames) => {
+          const overall = 0.05 + ratio * 0.8;
+          const label = `Rendering frame ${renderedFrame} of ${totalFrames} (1080×1920)...`;
+          setExportProgress(overall);
+          setExportStageLabel(label);
+          setExportModal({
+            open: true,
+            status: 'rendering',
+            progress: overall,
+            stageLabel: label,
+          });
+        },
+        signal
       );
 
       // Fallback for browsers without WebCodecs VideoEncoder: video-only MediaRecorder
@@ -678,14 +878,22 @@ export function StudioWorkspace() {
         const ctx = offscreen.getContext('2d');
         if (!ctx) throw new Error('Could not initialize 2D export context');
 
-        renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
+        renderVideoFrame(
+          ctx,
+          activeProject,
+          activeTimeline,
+          0,
+          channelName,
+          mediaRef.current,
+          themeId
+        );
         const canvasStream = offscreen.captureStream(FPS);
         const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
         const mimeType =
           mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
         const recorder = new MediaRecorder(canvasStream, {
           mimeType,
-          videoBitsPerSecond: 2_500_000,
+          videoBitsPerSecond: 10_000_000,
         });
         const chunks: Blob[] = [];
         recorder.ondataavailable = (ev) => {
@@ -700,8 +908,13 @@ export function StudioWorkspace() {
         let lastUiUpdate = 0;
         recorder.start(250);
 
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
           const step = () => {
+            if (signal.aborted) {
+              recorder.stop();
+              reject(new DOMException('Render cancelled by user', 'AbortError'));
+              return;
+            }
             const elapsedSec = (performance.now() - startPerf) / 1000;
             const frame = Math.min(
               activeTimeline.totalFrames - 1,
@@ -713,13 +926,22 @@ export function StudioWorkspace() {
               activeTimeline,
               frame,
               channelName,
-              mediaRef.current
+              mediaRef.current,
+              themeId
             );
-            if (elapsedSec - lastUiUpdate >= 0.4) {
+            if (elapsedSec - lastUiUpdate >= 0.35) {
               lastUiUpdate = elapsedSec;
               const ratio = Math.min(1, elapsedSec / Math.max(0.1, totalExportSec));
-              setExportProgress(ratio);
-              setExportStageLabel(`Recording fallback video (${Math.round(ratio * 100)}%)`);
+              const overall = 0.05 + ratio * 0.8;
+              const label = `Rendering frame ${frame + 1} of ${activeTimeline.totalFrames} (1080×1920)...`;
+              setExportProgress(overall);
+              setExportStageLabel(label);
+              setExportModal({
+                open: true,
+                status: 'rendering',
+                progress: overall,
+                stageLabel: label,
+              });
             }
             if (elapsedSec >= totalExportSec) {
               resolve();
@@ -748,21 +970,37 @@ export function StudioWorkspace() {
       const uploadChunks = async (
         blobToUpload: Blob,
         fileType: 'video' | 'audio',
-        finalizeOnLast: boolean
+        finalizeOnLast: boolean,
+        baseProgress: number,
+        progressSpan: number
       ): Promise<SaveVideoResponse | null> => {
         const totalChunks = Math.max(1, Math.ceil(blobToUpload.size / CHUNK_SIZE));
         let lastResponse: SaveVideoResponse | null = null;
         for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          if (signal.aborted) {
+            throw new DOMException('Render cancelled by user', 'AbortError');
+          }
           const start = chunkIndex * CHUNK_SIZE;
           const end = Math.min(blobToUpload.size, start + CHUNK_SIZE);
           const chunkBlob = blobToUpload.slice(start, end);
           const isLast = chunkIndex === totalChunks - 1;
 
-          setExportStageLabel(
-            isLast && finalizeOnLast
-              ? `Muxing synced MP4 in out/repo-research/${activeProject.meta.topicName}/video.mp4...`
-              : `Uploading ${fileType} chunk ${chunkIndex + 1} of ${totalChunks}...`
+          const overall = Math.min(
+            0.98,
+            baseProgress + ((chunkIndex + 0.5) / totalChunks) * progressSpan
           );
+          const label =
+            isLast && finalizeOnLast
+              ? 'Encoding 1080×1920 HD MP4 via FFmpeg...'
+              : `Uploading ${fileType} (${chunkIndex + 1}/${totalChunks})...`;
+          setExportProgress(overall);
+          setExportStageLabel(label);
+          setExportModal({
+            open: true,
+            status: 'rendering',
+            progress: overall,
+            stageLabel: label,
+          });
 
           const formData = new FormData();
           formData.append('topicName', activeProject.meta.topicName);
@@ -779,6 +1017,7 @@ export function StudioWorkspace() {
           const saveRes = await fetch('/api/out/save-video', {
             method: 'POST',
             body: formData,
+            signal,
           });
           const rawText = await saveRes.text();
           let parsed: SaveVideoResponse | null = null;
@@ -798,19 +1037,31 @@ export function StudioWorkspace() {
         return lastResponse;
       };
 
-      const videoResult = await uploadChunks(videoBlob, 'video', false);
-      const saveData = videoResult ? await uploadChunks(audioWavBlob, 'audio', true) : null;
+      const videoResult = await uploadChunks(videoBlob, 'video', false, 0.85, 0.06);
+      const saveData = videoResult
+        ? await uploadChunks(audioWavBlob, 'audio', true, 0.91, 0.08)
+        : null;
 
       if (saveData?.ok && saveData.downloadUrl) {
-        const a = document.createElement('a');
-        a.href = saveData.downloadUrl;
-        a.download = `${activeProject.meta.topicName}-video.mp4`;
-        a.click();
         await refreshOutFiles(activeProject.meta.topicName);
+        const cacheBustedPreviewUrl = `${saveData.downloadUrl}&v=${Date.now()}`;
+        const cacheBustedDownloadUrl = `${saveData.downloadUrl}&download=1&v=${Date.now()}`;
         setExportMessage(
           `Saved ${saveData.relativePath} (${((saveData.sizeBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB)`
         );
+        setExportModal({
+          open: true,
+          status: 'complete',
+          videoUrl: cacheBustedPreviewUrl,
+          downloadUrl: cacheBustedDownloadUrl,
+          downloadFilename: `${activeProject.meta.topicName}-video.mp4`,
+          sizeBytes: saveData.sizeBytes ?? 0,
+          codecLabel: 'FFmpeg MP4 (H.264 High · CRF 15)',
+          savedRelativePath:
+            saveData.relativePath ?? `out/repo-research/${activeProject.meta.topicName}/video.mp4`,
+        });
       } else {
+        setExportModal({ open: false });
         const url = URL.createObjectURL(videoBlob);
         const a = document.createElement('a');
         a.href = url;
@@ -822,8 +1073,14 @@ export function StudioWorkspace() {
         );
       }
     } catch (err) {
-      setRepoError(err instanceof Error ? err.message : 'Video export failed');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setExportModal({ open: false });
+      } else {
+        setExportModal({ open: false });
+        setRepoError(err instanceof Error ? err.message : 'Video export failed');
+      }
     } finally {
+      exportAbortRef.current = null;
       setIsExporting(false);
       setExportProgress(0);
       setExportStageLabel('');
@@ -1011,7 +1268,12 @@ export function StudioWorkspace() {
                     f.exists ? (
                       <a
                         key={f.name}
-                        href={`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}&name=${encodeURIComponent(f.name)}`}
+                        href={`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}&name=${encodeURIComponent(f.name)}${f.name === 'video.mp4' || f.name === 'voice.mp3' ? '&download=1' : ''}`}
+                        download={
+                          f.name === 'video.mp4' || f.name === 'voice.mp3'
+                            ? `${project.meta.topicName}-${f.name}`
+                            : undefined
+                        }
                         className="text-teal-300 hover:text-teal-200 underline underline-offset-2"
                       >
                         {f.name}
@@ -1070,7 +1332,7 @@ export function StudioWorkspace() {
               transition={{ duration: 0.18 }}
               className="flex flex-col gap-5"
             >
-              {/* Voice & Channel Bar */}
+              {/* Voice, Pitch, Style Theme & Channel Bar */}
               <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 flex flex-col gap-4 min-w-0">
                 <div className="flex flex-col gap-4">
                   <div className="flex flex-col gap-1.5">
@@ -1092,6 +1354,110 @@ export function StudioWorkspace() {
                           {v.id} · {v.tone}
                         </button>
                       ))}
+                    </div>
+                  </div>
+
+                  {/* Voice Pitch Slider */}
+                  <div className="flex flex-col gap-2 p-3 rounded-lg bg-[#0B0F17] border border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="tts-pitch-slider"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300"
+                      >
+                        <Sliders className="w-3.5 h-3.5 text-teal-400" />
+                        Voice Pitch
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono tabular-nums text-teal-300">
+                          {formatPitchLabel(pitchSemitones)}
+                        </span>
+                        {Math.abs(pitchSemitones) >= 0.05 && (
+                          <button
+                            type="button"
+                            onClick={() => setPitchSemitones(0)}
+                            disabled={isGeneratingAudio || isExporting}
+                            className="text-[11px] font-medium text-slate-400 hover:text-slate-200 underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                          >
+                            Reset
+                          </button>
+                        )}
+                        {Object.keys(sceneAudioBase64).length > 0 &&
+                          Math.abs(pitchSemitones - appliedPitch) >= 0.05 && (
+                            <button
+                              type="button"
+                              onClick={() => void applyPitchToCachedScenes(pitchSemitones)}
+                              disabled={isGeneratingAudio || isExporting}
+                              className="px-2.5 py-1 rounded-md bg-teal-400 text-slate-950 text-[11px] font-semibold hover:bg-teal-300 transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              Apply Pitch
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    <input
+                      id="tts-pitch-slider"
+                      type="range"
+                      min={-4}
+                      max={4}
+                      step={0.5}
+                      value={pitchSemitones}
+                      onChange={(e) => setPitchSemitones(Number(e.target.value))}
+                      disabled={isGeneratingAudio || isExporting}
+                      className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg disabled:opacity-50"
+                    />
+
+                    <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                      <span>-4.0 st Deeper</span>
+                      <span>0.0 Natural</span>
+                      <span>+4.0 st Higher</span>
+                    </div>
+                  </div>
+
+                  {/* Style Theme Switcher */}
+                  <div className="flex flex-col gap-1.5">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                      <Palette className="w-3.5 h-3.5 text-teal-400" />
+                      Style Theme
+                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {STYLE_THEMES.map((t) => {
+                        const isSelected = themeId === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setThemeId(t.id)}
+                            className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-teal-400/10 border-teal-400 text-white'
+                                : 'bg-[#0B0F17] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                            }`}
+                          >
+                            <span
+                              className="w-5 h-5 rounded-md border border-white/15 shrink-0 flex overflow-hidden"
+                              aria-hidden="true"
+                            >
+                              <span
+                                className="w-1/2 h-full"
+                                style={{ backgroundColor: t.swatches[0] }}
+                              />
+                              <span
+                                className="w-1/2 h-full"
+                                style={{ backgroundColor: t.swatches[1] }}
+                              />
+                            </span>
+                            <span className="min-w-0 flex flex-col">
+                              <span className="text-xs font-semibold leading-tight truncate">
+                                {t.label}
+                              </span>
+                              <span className="text-[10px] text-slate-400 leading-tight truncate">
+                                {t.desc}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -1397,6 +1763,7 @@ export function StudioWorkspace() {
             exportProgress={exportProgress}
             exportStageLabel={exportStageLabel}
             channelName={channelName}
+            themeId={themeId}
             hasAllAudio={hasAllAudio}
             mediaVersion={mediaTick}
             onTogglePlay={handleTogglePlay}
@@ -1408,6 +1775,15 @@ export function StudioWorkspace() {
           />
         </aside>
       </main>
+
+      <ExportModal
+        state={exportModal}
+        onCancel={() => {
+          exportAbortRef.current?.abort();
+          setExportModal({ open: false });
+        }}
+        onClose={() => setExportModal({ open: false })}
+      />
     </div>
   );
 }
