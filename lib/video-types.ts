@@ -4,6 +4,8 @@ export type VoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 
 export type VideoThemeId = 'studio' | 'minimalist' | 'cyberpunk' | 'soft';
 
+export type VideoTransitionId = 'fade' | 'slide' | 'zoom' | 'dissolve';
+
 export type BgmTrackId =
   | 'none'
   | 'ambient-tech'
@@ -45,6 +47,7 @@ export interface SceneScript {
   narration: string;
   caption: string;
   captionTimings?: CaptionTiming[];
+  transition?: VideoTransitionId;
   reveals: [number, SfxName][];
   defaultDurationSec: number;
 }

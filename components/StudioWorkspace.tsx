@@ -10,6 +10,7 @@ import {
   FileText,
   Film,
   GitFork,
+  Layers,
   Loader2,
   Mic,
   Music,
@@ -26,7 +27,13 @@ import {
   X,
 } from 'lucide-react';
 import { FPS, SENDCMS_PROJECT } from '@/lib/sendcms-preset';
-import { BgmTrackId, RepoVideoProject, VideoThemeId, VoiceName } from '@/lib/video-types';
+import {
+  BgmTrackId,
+  RepoVideoProject,
+  VideoThemeId,
+  VideoTransitionId,
+  VoiceName,
+} from '@/lib/video-types';
 import {
   LoadedMedia,
   VIDEO_HEIGHT,
@@ -69,6 +76,17 @@ const STYLE_THEMES: Array<{
   { id: 'soft', label: 'Soft Pastel', desc: 'Warm Peach & Indigo', swatches: ['#fbf6f0', '#e07a5f'] },
 ];
 
+const SCENE_TRANSITIONS: Array<{
+  id: VideoTransitionId;
+  label: string;
+  desc: string;
+}> = [
+  { id: 'fade', label: 'Fade', desc: 'Smooth dip fade between scenes' },
+  { id: 'slide', label: 'Slide', desc: 'Horizontal glide across frame' },
+  { id: 'zoom', label: 'Zoom', desc: 'Dynamic camera scale push' },
+  { id: 'dissolve', label: 'Dissolve', desc: 'Seamless cross-blend overlap' },
+];
+
 function formatPitchLabel(semitones: number): string {
   if (Math.abs(semitones) < 0.05) return '0.0 st · Natural';
   const sign = semitones > 0 ? '+' : '';
@@ -88,6 +106,7 @@ export function StudioWorkspace() {
   const [pitchSemitones, setPitchSemitones] = useState<number>(0);
   const [appliedPitch, setAppliedPitch] = useState<number>(0);
   const [themeId, setThemeId] = useState<VideoThemeId>('studio');
+  const [transitionId, setTransitionId] = useState<VideoTransitionId>('fade');
 
   // Background music & volume balance state
   const [bgmTrackId, setBgmTrackId] = useState<BgmTrackId>('none');
@@ -948,6 +967,28 @@ export function StudioWorkspace() {
     }
   };
 
+  const handleUpdateSceneTransition = (
+    idx: number,
+    value: VideoTransitionId | 'default'
+  ) => {
+    setProject((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((s, i) =>
+        i === idx
+          ? { ...s, transition: value === 'default' ? undefined : value }
+          : s
+      ),
+    }));
+  };
+
+  const handleApplyTransitionToAll = (nextTransition: VideoTransitionId) => {
+    setTransitionId(nextTransition);
+    setProject((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((s) => ({ ...s, transition: undefined })),
+    }));
+  };
+
   const handleLoadRepo = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!repoInput.trim()) return;
@@ -1087,7 +1128,8 @@ export function StudioWorkspace() {
             frame,
             channelName,
             mediaRef.current,
-            themeId
+            themeId,
+            transitionId
           ),
         (ratio, renderedFrame, totalFrames) => {
           const overall = 0.05 + ratio * 0.8;
@@ -1123,7 +1165,8 @@ export function StudioWorkspace() {
           0,
           channelName,
           mediaRef.current,
-          themeId
+          themeId,
+          transitionId
         );
         const canvasStream = offscreen.captureStream(FPS);
         const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
@@ -1165,7 +1208,8 @@ export function StudioWorkspace() {
               frame,
               channelName,
               mediaRef.current,
-              themeId
+              themeId,
+              transitionId
             );
             if (elapsedSec - lastUiUpdate >= 0.35) {
               lastUiUpdate = elapsedSec;
@@ -1699,6 +1743,47 @@ export function StudioWorkspace() {
                     </div>
                   </div>
 
+                  {/* Scene Transition Selection Menu */}
+                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-1 border-t border-slate-800/80">
+                    <div className="flex flex-col gap-1.5 flex-1">
+                      <label
+                        htmlFor="scene-transition-select"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400"
+                      >
+                        <Layers className="w-3.5 h-3.5 text-teal-400" />
+                        Scene Transition Effect
+                      </label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          id="scene-transition-select"
+                          value={transitionId}
+                          onChange={(e) =>
+                            handleApplyTransitionToAll(e.target.value as VideoTransitionId)
+                          }
+                          disabled={isExporting}
+                          className="flex-1 min-w-[200px] px-3 py-2 bg-[#0B0F17] border border-slate-800 rounded-lg text-xs font-medium text-slate-100 focus:outline-none focus:border-teal-400/70 cursor-pointer disabled:opacity-50"
+                        >
+                          {SCENE_TRANSITIONS.map((tr) => (
+                            <option key={tr.id} value={tr.id}>
+                              {tr.label} — {tr.desc}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const scene2Start = timeline.scenes[1]?.startFrame ?? 0;
+                            handleSeekFrame(Math.max(0, scene2Start + 4));
+                          }}
+                          disabled={isExporting}
+                          className="px-3 py-2 rounded-lg border border-slate-700 bg-[#0B0F17] text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          Preview Transition
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
                     <div className="flex flex-col gap-1 flex-1 sm:max-w-[200px]">
                       <label
@@ -2001,7 +2086,29 @@ export function StudioWorkspace() {
                           </span>
                         </button>
 
-                        <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-slate-400">
+                        <div className="flex flex-wrap items-center gap-2.5 text-xs font-mono tabular-nums text-slate-400">
+                          {idx > 0 && (
+                            <select
+                              aria-label={`Transition into ${scene.label}`}
+                              value={scene.transition ?? 'default'}
+                              onChange={(e) =>
+                                handleUpdateSceneTransition(
+                                  idx,
+                                  e.target.value as VideoTransitionId | 'default'
+                                )
+                              }
+                              className="px-2 py-1 rounded-md border border-slate-700 bg-[#0B0F17] text-[11px] font-sans text-slate-200 focus:outline-none focus:border-teal-400/70 cursor-pointer"
+                            >
+                              <option value="default">
+                                Transition: Default ({SCENE_TRANSITIONS.find((t) => t.id === transitionId)?.label})
+                              </option>
+                              {SCENE_TRANSITIONS.map((tr) => (
+                                <option key={tr.id} value={tr.id}>
+                                  Transition: {tr.label}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           <span>{(st.durationFrames / FPS).toFixed(1)}s</span>
                           <span aria-hidden="true">·</span>
                           <span>
@@ -2235,6 +2342,7 @@ export function StudioWorkspace() {
             exportStageLabel={exportStageLabel}
             channelName={channelName}
             themeId={themeId}
+            transitionId={transitionId}
             hasAllAudio={hasAllAudio}
             mediaVersion={mediaTick}
             onTogglePlay={handleTogglePlay}

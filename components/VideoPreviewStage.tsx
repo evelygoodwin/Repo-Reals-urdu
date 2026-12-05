@@ -13,7 +13,7 @@ import {
   Maximize2,
   Minimize2,
 } from 'lucide-react';
-import { RepoVideoProject, VideoThemeId } from '@/lib/video-types';
+import { RepoVideoProject, VideoThemeId, VideoTransitionId } from '@/lib/video-types';
 import {
   LoadedMedia,
   TimelinePlan,
@@ -36,6 +36,7 @@ interface VideoPreviewStageProps {
   exportStageLabel: string;
   channelName: string;
   themeId: VideoThemeId;
+  transitionId: VideoTransitionId;
   hasAllAudio: boolean;
   mediaVersion: number;
   onTogglePlay: () => void;
@@ -59,6 +60,7 @@ export function VideoPreviewStage({
   exportStageLabel,
   channelName,
   themeId,
+  transitionId,
   hasAllAudio,
   mediaVersion,
   onTogglePlay,
@@ -95,8 +97,27 @@ export function VideoPreviewStage({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    renderVideoFrame(ctx, project, timeline, currentFrame, channelName, mediaRef.current, themeId);
-  }, [project, timeline, currentFrame, channelName, themeId, mediaRef, mediaVersion, fontsLoadedTick]);
+    renderVideoFrame(
+      ctx,
+      project,
+      timeline,
+      currentFrame,
+      channelName,
+      mediaRef.current,
+      themeId,
+      transitionId
+    );
+  }, [
+    project,
+    timeline,
+    currentFrame,
+    channelName,
+    themeId,
+    transitionId,
+    mediaRef,
+    mediaVersion,
+    fontsLoadedTick,
+  ]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
