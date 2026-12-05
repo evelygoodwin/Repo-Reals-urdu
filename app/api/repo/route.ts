@@ -246,16 +246,23 @@ export async function POST(req: NextRequest) {
     ];
 
     const rawScenes = Array.isArray(parsedJson.scenes) ? parsedJson.scenes.slice(0, 6) : [];
-    const scenes = rawScenes.map((s: Record<string, string>, idx: number) => ({
-      id: s.id || `0${idx + 1}_scene`,
-      index: idx,
-      label: s.label || `Scene ${idx + 1}`,
-      title: s.title || metaJson.full_name,
-      narration: s.narration || '',
-      caption: s.caption || s.narration || '',
-      reveals: defaultReveals[idx] || [],
-      defaultDurationSec: 9.2,
-    }));
+    const scenes = rawScenes.map((s: Record<string, string>, idx: number) => {
+      const cleanId = String(s.id || '')
+        .trim()
+        .replace(/[^A-Za-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 60);
+      return {
+        id: cleanId || `0${idx + 1}_scene`,
+        index: idx,
+        label: s.label || `Scene ${idx + 1}`,
+        title: s.title || metaJson.full_name,
+        narration: s.narration || '',
+        caption: s.caption || s.narration || '',
+        reveals: defaultReveals[idx] || [],
+        defaultDurationSec: 9.2,
+      };
+    });
 
     const project: RepoVideoProject = {
       meta: {
@@ -302,6 +309,8 @@ export async function POST(req: NextRequest) {
     // Persist all fetched repo data into out/repo-research/<TopicName>/
     try {
       const topicDir = await ensureTopicDir(project.meta.topicName);
+      // Clear stale cached audio from older scripts of this repo so fresh voices match the new script
+      await fs.rm(path.join(topicDir, 'audio'), { recursive: true, force: true }).catch(() => undefined);
       await Promise.all([
         fs.writeFile(path.join(topicDir, 'meta.json'), JSON.stringify(metaJson, null, 2), 'utf8'),
         fs.writeFile(path.join(topicDir, 'README.md'), readmeText, 'utf8'),

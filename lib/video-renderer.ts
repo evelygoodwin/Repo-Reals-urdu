@@ -1,9 +1,10 @@
 import { CaptionTiming, RepoVideoProject } from './video-types';
 import {
-  BUFFER_FRAMES,
   FPS,
+  INTRO_LEAD_FRAMES,
   OUTRO_HOLD_FRAMES,
-  PADDING_FRAMES,
+  TRANSITION_IN_FRAMES,
+  TRANSITION_OUT_FRAMES,
 } from './sendcms-preset';
 import { filterSfxCues, SfxCue } from './audio-engine';
 
@@ -25,6 +26,8 @@ function getUrduFontFamily(): string {
 export interface SceneTiming {
   index: number;
   startFrame: number;
+  voiceDelayFrames: number;
+  voiceStartFrame: number;
   durationFrames: number;
   speechFrames: number;
 }
@@ -52,22 +55,35 @@ export function computeTimeline(
   for (let i = 0; i < project.scenes.length; i++) {
     const scene = project.scenes[i];
     const audioSec = sceneAudioDurationsSec[i] ?? scene.defaultDurationSec;
-    const speechFrames = Math.max(60, Math.round(audioSec * FPS));
-    const manifestFrames = speechFrames + PADDING_FRAMES;
+    const speechFrames = Math.max(60, Math.ceil(audioSec * FPS));
+    const voiceDelayFrames = i === 0 ? INTRO_LEAD_FRAMES : TRANSITION_IN_FRAMES;
     const durationFrames =
-      manifestFrames - PADDING_FRAMES + BUFFER_FRAMES + (i === lastIndex ? OUTRO_HOLD_FRAMES : 0);
+      voiceDelayFrames +
+      speechFrames +
+      TRANSITION_OUT_FRAMES +
+      (i === lastIndex ? OUTRO_HOLD_FRAMES : 0);
 
     const start = cursor;
+    const voiceStartFrame = start + voiceDelayFrames;
     scenes.push({
       index: i,
       startFrame: start,
+      voiceDelayFrames,
+      voiceStartFrame,
       durationFrames,
       speechFrames,
     });
 
+    if (i > 0) {
+      rawCues.push({
+        frame: start,
+        sound: 'mallet',
+      });
+    }
+
     for (const [share, sound] of scene.reveals) {
       rawCues.push({
-        frame: start + Math.round(speechFrames * share),
+        frame: voiceStartFrame + Math.round(speechFrames * share),
         sound,
       });
     }
@@ -269,14 +285,17 @@ export function renderVideoFrame(
   ctx.textBaseline = 'middle';
   ctx.fillText(badgeLabel, VIDEO_WIDTH / 2, badgeY + badgeH / 2 + 1);
 
-  // 3. SceneShell opacity (fade out in last 6 frames; Scene 1 has no fade in at frame 0)
-  const fadeOut = interpolate(
-    localFrame,
-    [sceneTiming.durationFrames - 6, sceneTiming.durationFrames],
-    [1, 0]
-  );
+  // 3. SceneShell opacity (transition in over 8 frames before voice starts; fade out over 7 frames after voice ends)
+  const isLastScene = sceneTiming.index === project.scenes.length - 1;
+  const fadeOut = isLastScene
+    ? 1
+    : interpolate(
+        localFrame,
+        [sceneTiming.durationFrames - 7, sceneTiming.durationFrames - 1],
+        [1, 0]
+      );
   const fadeIn =
-    sceneTiming.index === 0 ? 1 : interpolate(localFrame, [0, 6], [0, 1]);
+    sceneTiming.index === 0 ? 1 : interpolate(localFrame, [0, 8], [0, 1]);
   const sceneAlpha = clamp(Math.min(fadeIn, fadeOut));
 
   ctx.save();
@@ -295,8 +314,8 @@ export function renderVideoFrame(
 
   const revealFrame = (itemIdx: number): number => {
     const entry = scene.reveals[itemIdx];
-    if (!entry) return 0;
-    return Math.round(sceneTiming.speechFrames * entry[0]);
+    if (!entry) return sceneTiming.voiceDelayFrames;
+    return sceneTiming.voiceDelayFrames + Math.round(sceneTiming.speechFrames * entry[0]);
   };
 
   // 4. Scene-Specific Content
@@ -712,13 +731,17 @@ export function renderVideoFrame(
     ctx.restore();
   }
 
-  // 5. SubtitleBox (top: 1520, single-line pill, border #54f0ca60, bg #091925)
-  const activeChunk = getActiveCaptionChunk(
-    scene.caption,
-    localFrame,
-    sceneTiming.speechFrames,
-    scene.captionTimings
-  );
+  // 5. SubtitleBox (synced strictly to voiceLocalFrame so captions start when voice starts and clear before transition out)
+  const voiceLocalFrame = localFrame - sceneTiming.voiceDelayFrames;
+  const activeChunk =
+    voiceLocalFrame >= 0 && voiceLocalFrame <= sceneTiming.speechFrames + 2
+      ? getActiveCaptionChunk(
+          scene.caption,
+          Math.min(voiceLocalFrame, sceneTiming.speechFrames),
+          sceneTiming.speechFrames,
+          scene.captionTimings
+        )
+      : '';
   if (activeChunk) {
     ctx.save();
     const isUrdu = URDU_SCRIPT_RE.test(activeChunk);

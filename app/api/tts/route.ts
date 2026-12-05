@@ -86,34 +86,37 @@ export async function POST(req: NextRequest) {
 
     const captionChunks = splitChunks(caption, text);
 
-    // Serve disk-cached WAV if already synthesized and not forced
+    // Serve disk-cached WAV only if it was generated per-scene (no legacy master_full.wav batch file)
     if (!force && topicName && sceneId) {
       try {
         const safeId = sanitizeFileId(sceneId);
         const audioDir = path.join(getTopicDir(topicName), 'audio');
-        const cachedPath = path.join(audioDir, `${safeId}.wav`);
-        const cachedBuf = await fs.readFile(cachedPath);
-        if (cachedBuf.length > 44) {
-          let captionTimings: CaptionTiming[] | undefined;
-          try {
-            const raw = await fs.readFile(path.join(audioDir, 'timings.json'), 'utf8');
-            const parsed = JSON.parse(raw) as Record<string, CaptionTiming[]>;
-            if (Array.isArray(parsed[safeId]) && parsed[safeId].length === captionChunks.length) {
-              captionTimings = parsed[safeId];
+        const legacyMaster = await fs.stat(path.join(audioDir, 'master_full.wav')).catch(() => null);
+        if (!legacyMaster) {
+          const cachedPath = path.join(audioDir, `${safeId}.wav`);
+          const cachedBuf = await fs.readFile(cachedPath);
+          if (cachedBuf.length > 44) {
+            let captionTimings: CaptionTiming[] | undefined;
+            try {
+              const raw = await fs.readFile(path.join(audioDir, 'timings.json'), 'utf8');
+              const parsed = JSON.parse(raw) as Record<string, CaptionTiming[]>;
+              if (Array.isArray(parsed[safeId]) && parsed[safeId].length === captionChunks.length) {
+                captionTimings = parsed[safeId];
+              }
+            } catch {
+              // ignore missing timings
             }
-          } catch {
-            // ignore missing timings
+            if (!captionTimings) {
+              captionTimings = await alignSingleWavCaptions(cachedBuf, cachedPath, text, captionChunks);
+            }
+            return NextResponse.json({
+              audioBase64: cachedBuf.toString('base64'),
+              mimeType: 'audio/wav',
+              voiceName,
+              captionTimings,
+              cached: true,
+            });
           }
-          if (!captionTimings) {
-            captionTimings = await alignSingleWavCaptions(cachedBuf, cachedPath, text, captionChunks);
-          }
-          return NextResponse.json({
-            audioBase64: cachedBuf.toString('base64'),
-            mimeType: 'audio/wav',
-            voiceName,
-            captionTimings,
-            cached: true,
-          });
         }
       } catch {
         // Cache miss — proceed to Gemini TTS
@@ -156,6 +159,15 @@ export async function POST(req: NextRequest) {
       const safeSceneId = sanitizeFileId(sceneId);
       const audioDir = path.join(topicDir, 'audio');
       await fs.mkdir(audioDir, { recursive: true });
+      const legacyMaster = await fs.stat(path.join(audioDir, 'master_full.wav')).catch(() => null);
+      if (legacyMaster) {
+        const oldFiles = await fs.readdir(audioDir).catch(() => []);
+        await Promise.all(
+          oldFiles
+            .filter((f) => f.endsWith('.wav') || f === 'timings.json')
+            .map((f) => fs.rm(path.join(audioDir, f), { force: true }).catch(() => undefined))
+        );
+      }
       const wavPath = path.join(audioDir, `${safeSceneId}.wav`);
       await fs.writeFile(wavPath, wavBuf);
 

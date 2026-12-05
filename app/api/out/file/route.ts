@@ -46,22 +46,27 @@ export async function GET(req: NextRequest) {
       const audioDir = path.join(topicDir, 'audio');
       try {
         const entries = await fs.readdir(audioDir);
-        cachedScenes = entries
-          .filter((e) => e.endsWith('.wav') && e !== 'master_full.wav')
-          .map((e) => e.replace(/\.wav$/, ''));
+        const hasLegacyBatch = entries.includes('master_full.wav');
+        if (!hasLegacyBatch) {
+          cachedScenes = entries
+            .filter((e) => e.endsWith('.wav') && e !== 'master_full.wav')
+            .map((e) => e.replace(/\.wav$/, ''));
+        }
       } catch {
         cachedScenes = [];
       }
 
       let captionTimings: Record<string, Array<{ startSec: number; endSec: number }>> | null = null;
-      try {
-        const raw = await fs.readFile(path.join(audioDir, 'timings.json'), 'utf8');
-        captionTimings = JSON.parse(raw) as Record<
-          string,
-          Array<{ startSec: number; endSec: number }>
-        >;
-      } catch {
-        captionTimings = null;
+      if (cachedScenes.length > 0) {
+        try {
+          const raw = await fs.readFile(path.join(audioDir, 'timings.json'), 'utf8');
+          captionTimings = JSON.parse(raw) as Record<
+            string,
+            Array<{ startSec: number; endSec: number }>
+          >;
+        } catch {
+          captionTimings = null;
+        }
       }
 
       return NextResponse.json({

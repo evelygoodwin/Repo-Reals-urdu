@@ -29,6 +29,10 @@ import {
   renderVideoFrame,
 } from '@/lib/video-renderer';
 import { decodeWavBase64, scheduleSfxAtTime } from '@/lib/audio-engine';
+import {
+  encodeFramesToIvfBlob,
+  renderOfflineMasterAudioWav,
+} from '@/lib/video-exporter';
 import { VideoPreviewStage } from './VideoPreviewStage';
 
 type WorkspaceTab = 'preview' | 'script' | 'facts' | 'setup';
@@ -254,68 +258,13 @@ export function StudioWorkspace() {
       const timingsBySceneId: Record<string, Array<{ startSec: number; endSec: number }>> = {};
 
       try {
-        // Use 1 single batch TTS call when synthesizing multiple scenes to save API quota (6x fewer requests)
-        if (indices.length > 1 && indices.length === project.scenes.length) {
-          setAudioProgressLabel('Synthesizing & aligning 6-scene Urdu voiceover...');
-          const res = await fetch('/api/tts/batch', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              topicName: project.meta.topicName,
-              voiceName: targetVoice,
-              force,
-              scenes: project.scenes.map((s) => ({
-                id: s.id,
-                text: s.narration,
-                caption: s.caption,
-              })),
-            }),
-          });
-          const data = await res.json();
-          if (!res.ok || !Array.isArray(data.scenes)) {
-            throw new Error(data.error || 'Batch TTS synthesis failed');
-          }
-
-          for (let i = 0; i < project.scenes.length; i++) {
-            const scene = project.scenes[i];
-            const match = data.scenes.find(
-              (item: {
-                id: string;
-                audioBase64: string;
-                captionTimings?: Array<{ startSec: number; endSec: number }>;
-              }) => item.id === scene.id
-            );
-            if (!match?.audioBase64) continue;
-            const decoded = await decodeWavBase64(ctx, match.audioBase64);
-            newBase64[i] = match.audioBase64;
-            newDurations[i] = decoded.duration;
-            buffers[i] = decoded;
-            if (Array.isArray(match.captionTimings)) {
-              timingsBySceneId[scene.id] = match.captionTimings;
-            }
-          }
-
-          if (Object.keys(timingsBySceneId).length > 0) {
-            setProject((prev) => ({
-              ...prev,
-              scenes: prev.scenes.map((s) =>
-                timingsBySceneId[s.id] ? { ...s, captionTimings: timingsBySceneId[s.id] } : s
-              ),
-            }));
-          }
-
-          audioBuffersRef.current = buffers;
-          setSceneAudioBase64(newBase64);
-          setSceneAudioDurations(newDurations);
-          await refreshOutFiles(project.meta.topicName);
-          return { buffers, timingsBySceneId };
-        }
-
         for (let step = 0; step < indices.length; step++) {
           const idx = indices[step];
           const scene = project.scenes[idx];
           if (!scene) continue;
-          setAudioProgressLabel(`Synthesizing & aligning scene ${step + 1} of ${indices.length} (${scene.label})...`);
+          setAudioProgressLabel(
+            `Synthesizing Urdu voice ${step + 1} of ${indices.length} (${scene.label})...`
+          );
 
           const res = await fetch('/api/tts', {
             method: 'POST',
@@ -422,15 +371,15 @@ export function StudioWorkspace() {
       masterGain.connect(ctx.destination);
       activeNodesRef.current.push(masterGain);
 
-      // Schedule each scene's TTS AudioBuffer
+      // Schedule each scene's TTS AudioBuffer at voiceStartFrame (after transition-in completes)
       for (const st of activeTimeline.scenes) {
         const buffer = audioBuffersRef.current[st.index];
         if (!buffer) continue;
-        const sceneEndFrame = st.startFrame + st.durationFrames;
-        if (sceneEndFrame <= startFrame) continue;
+        const voiceEndFrame = st.voiceStartFrame + st.speechFrames;
+        if (voiceEndFrame <= startFrame) continue;
 
-        const offsetSec = Math.max(0, (startFrame - st.startFrame) / FPS);
-        const delaySec = Math.max(0, (st.startFrame - startFrame) / FPS);
+        const offsetSec = Math.max(0, (startFrame - st.voiceStartFrame) / FPS);
+        const delaySec = Math.max(0, (st.voiceStartFrame - startFrame) / FPS);
         if (offsetSec < buffer.duration) {
           const src = ctx.createBufferSource();
           src.buffer = buffer;
@@ -507,11 +456,20 @@ export function StudioWorkspace() {
     if (missing.length > 0 && !ttsError) {
       const synthResult = await synthesizeScenes(missing);
       if (synthResult) {
-        const durMap: Record<number, number> = { ...sceneAudioDurations };
-        for (const [k, buf] of Object.entries(synthResult.buffers)) {
-          durMap[Number(k)] = buf.duration;
+        const durMap: Record<number, number> = {};
+        for (let i = 0; i < project.scenes.length; i++) {
+          const buf = synthResult.buffers[i] ?? audioBuffersRef.current[i];
+          if (buf) durMap[i] = buf.duration;
         }
-        updatedTimeline = computeTimeline(project, durMap);
+        const updatedProject = {
+          ...project,
+          scenes: project.scenes.map((s) =>
+            synthResult.timingsBySceneId[s.id]
+              ? { ...s, captionTimings: synthResult.timingsBySceneId[s.id] }
+              : s
+          ),
+        };
+        updatedTimeline = computeTimeline(updatedProject, durMap);
       }
     }
 
@@ -554,10 +512,10 @@ export function StudioWorkspace() {
       for (const st of timeline.scenes) {
         const buffer = audioBuffersRef.current[st.index];
         if (!buffer) continue;
-        const sceneEndFrame = st.startFrame + st.durationFrames;
-        if (sceneEndFrame <= currentFrame) continue;
-        const offsetSec = Math.max(0, (currentFrame - st.startFrame) / FPS);
-        const delaySec = Math.max(0, (st.startFrame - currentFrame) / FPS);
+        const voiceEndFrame = st.voiceStartFrame + st.speechFrames;
+        if (voiceEndFrame <= currentFrame) continue;
+        const offsetSec = Math.max(0, (currentFrame - st.voiceStartFrame) / FPS);
+        const delaySec = Math.max(0, (st.voiceStartFrame - currentFrame) / FPS);
         if (offsetSec < buffer.duration) {
           const src = ctx.createBufferSource();
           src.buffer = buffer;
@@ -666,9 +624,10 @@ export function StudioWorkspace() {
     if (missing.length > 0 && !ttsError) {
       const synthResult = await synthesizeScenes(missing);
       if (synthResult) {
-        const durMap: Record<number, number> = { ...sceneAudioDurations };
-        for (const [k, buf] of Object.entries(synthResult.buffers)) {
-          durMap[Number(k)] = buf.duration;
+        const durMap: Record<number, number> = {};
+        for (let i = 0; i < project.scenes.length; i++) {
+          const buf = synthResult.buffers[i] ?? audioBuffersRef.current[i];
+          if (buf) durMap[i] = buf.duration;
         }
         activeProject = {
           ...project,
@@ -683,114 +642,99 @@ export function StudioWorkspace() {
       // If TTS returned quota error, continue exporting visual + SFX video instead of blocking
     }
 
-    if (typeof MediaRecorder === 'undefined') {
-      setTtsError('MediaRecorder video export is not supported in this browser.');
-      return;
-    }
-
     setIsExporting(true);
     setExportProgress(0);
-    setExportStageLabel('');
+    setExportStageLabel('Mixing sample-exact master audio...');
 
     try {
-      const offscreen = document.createElement('canvas');
-      offscreen.width = VIDEO_WIDTH;
-      offscreen.height = VIDEO_HEIGHT;
-      const ctx = offscreen.getContext('2d');
-      if (!ctx) throw new Error('Could not initialize 2D export context');
+      // 1. Render sample-exact stereo audio track offline (immune to CPU/tab frame drift)
+      const audioWavBlob = await renderOfflineMasterAudioWav(
+        activeTimeline,
+        audioBuffersRef.current
+      );
 
-      // Pre-render frame 0 before starting MediaRecorder capture stream
-      renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
+      // 2. Render video frames deterministically via WebCodecs VideoEncoder (exact 30fps CFR)
+      setExportStageLabel('Rendering 1080x1920 frames (0%)');
+      let videoExt: 'ivf' | 'webm' = 'ivf';
+      let videoBlob = await encodeFramesToIvfBlob(
+        activeTimeline.totalFrames,
+        (ctx, frame) =>
+          renderVideoFrame(ctx, activeProject, activeTimeline, frame, channelName, mediaRef.current),
+        (ratio) => {
+          setExportProgress(ratio);
+          setExportStageLabel(`Encoding 1080x1920 frames (${Math.round(ratio * 100)}%)`);
+        }
+      );
 
-      const audioCtx = ensureAudioContext();
-      const dest = audioCtx.createMediaStreamDestination();
+      // Fallback for browsers without WebCodecs VideoEncoder: video-only MediaRecorder
+      if (!videoBlob) {
+        if (typeof MediaRecorder === 'undefined') {
+          throw new Error('Video export is not supported in this browser.');
+        }
+        videoExt = 'webm';
+        const offscreen = document.createElement('canvas');
+        offscreen.width = VIDEO_WIDTH;
+        offscreen.height = VIDEO_HEIGHT;
+        const ctx = offscreen.getContext('2d');
+        if (!ctx) throw new Error('Could not initialize 2D export context');
 
-      const canvasStream = offscreen.captureStream(FPS);
-      const combinedStream = new MediaStream([
-        ...canvasStream.getVideoTracks(),
-        ...dest.stream.getAudioTracks(),
-      ]);
-
-      const mimeCandidates = [
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
-        'video/webm',
-      ];
-      const mimeType =
-        mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
-
-      const recorder = new MediaRecorder(combinedStream, {
-        mimeType,
-        videoBitsPerSecond: 2_500_000,
-      });
-
-      const chunks: Blob[] = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-
-      const recordingDone = new Promise<Blob>((resolve) => {
-        recorder.onstop = () => {
-          resolve(new Blob(chunks, { type: mimeType }));
+        renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
+        const canvasStream = offscreen.captureStream(FPS);
+        const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+        const mimeType =
+          mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+        const recorder = new MediaRecorder(canvasStream, {
+          mimeType,
+          videoBitsPerSecond: 2_500_000,
+        });
+        const chunks: Blob[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) chunks.push(ev.data);
         };
-      });
+        const recordingDone = new Promise<Blob>((resolve) => {
+          recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+        });
 
-      const totalExportSec = activeTimeline.totalFrames / FPS;
-      const startAudioTime = audioCtx.currentTime + 0.12;
+        const totalExportSec = activeTimeline.totalFrames / FPS;
+        const startPerf = performance.now();
+        let lastUiUpdate = 0;
+        recorder.start(250);
 
-      for (const st of activeTimeline.scenes) {
-        const buffer = audioBuffersRef.current[st.index];
-        if (!buffer) continue;
-        const src = audioCtx.createBufferSource();
-        src.buffer = buffer;
-        src.connect(dest);
-        src.start(startAudioTime + st.startFrame / FPS);
-      }
-
-      for (const cue of activeTimeline.sfxCues) {
-        scheduleSfxAtTime(
-          audioCtx,
-          dest,
-          cue.sound,
-          startAudioTime + cue.frame / FPS,
-          cue.gain
-        );
-      }
-
-      recorder.start(250);
-
-      await new Promise<void>((resolve) => {
-        const step = () => {
-          // Lock video frame progression strictly to AudioContext hardware sample clock
-          const elapsedSec = Math.max(0, audioCtx.currentTime - startAudioTime);
-          const frame = Math.min(
-            activeTimeline.totalFrames - 1,
-            Math.floor(elapsedSec * FPS)
-          );
-          renderVideoFrame(
-            ctx,
-            activeProject,
-            activeTimeline,
-            frame,
-            channelName,
-            mediaRef.current
-          );
-          setExportProgress(Math.min(1, elapsedSec / Math.max(0.1, totalExportSec)));
-
-          if (elapsedSec >= totalExportSec) {
-            resolve();
-            return;
-          }
+        await new Promise<void>((resolve) => {
+          const step = () => {
+            const elapsedSec = (performance.now() - startPerf) / 1000;
+            const frame = Math.min(
+              activeTimeline.totalFrames - 1,
+              Math.floor(elapsedSec * FPS)
+            );
+            renderVideoFrame(
+              ctx,
+              activeProject,
+              activeTimeline,
+              frame,
+              channelName,
+              mediaRef.current
+            );
+            if (elapsedSec - lastUiUpdate >= 0.4) {
+              lastUiUpdate = elapsedSec;
+              const ratio = Math.min(1, elapsedSec / Math.max(0.1, totalExportSec));
+              setExportProgress(ratio);
+              setExportStageLabel(`Recording fallback video (${Math.round(ratio * 100)}%)`);
+            }
+            if (elapsedSec >= totalExportSec) {
+              resolve();
+              return;
+            }
+            requestAnimationFrame(step);
+          };
           requestAnimationFrame(step);
-        };
-        requestAnimationFrame(step);
-      });
+        });
 
-      recorder.stop();
-      const blob = await recordingDone;
+        recorder.stop();
+        videoBlob = await recordingDone;
+      }
 
       const CHUNK_SIZE = 2 * 1024 * 1024;
-      const totalChunks = Math.max(1, Math.ceil(blob.size / CHUNK_SIZE));
       const uploadId = `${Date.now()}`;
       type SaveVideoResponse = {
         ok?: boolean;
@@ -799,65 +743,82 @@ export function StudioWorkspace() {
         sizeBytes?: number;
         error?: string;
       };
-      let saveData: SaveVideoResponse | null = null;
       let serverSaveFailedReason = '';
 
-      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-        const start = chunkIndex * CHUNK_SIZE;
-        const end = Math.min(blob.size, start + CHUNK_SIZE);
-        const chunkBlob = blob.slice(start, end, mimeType);
+      const uploadChunks = async (
+        blobToUpload: Blob,
+        fileType: 'video' | 'audio',
+        finalizeOnLast: boolean
+      ): Promise<SaveVideoResponse | null> => {
+        const totalChunks = Math.max(1, Math.ceil(blobToUpload.size / CHUNK_SIZE));
+        let lastResponse: SaveVideoResponse | null = null;
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          const start = chunkIndex * CHUNK_SIZE;
+          const end = Math.min(blobToUpload.size, start + CHUNK_SIZE);
+          const chunkBlob = blobToUpload.slice(start, end);
+          const isLast = chunkIndex === totalChunks - 1;
 
-        setExportStageLabel(
-          chunkIndex < totalChunks - 1
-            ? `Uploading video chunk ${chunkIndex + 1} of ${totalChunks}...`
-            : `Transcoding & saving out/repo-research/${project.meta.topicName}/video.mp4...`
-        );
+          setExportStageLabel(
+            isLast && finalizeOnLast
+              ? `Muxing synced MP4 in out/repo-research/${activeProject.meta.topicName}/video.mp4...`
+              : `Uploading ${fileType} chunk ${chunkIndex + 1} of ${totalChunks}...`
+          );
 
-        const formData = new FormData();
-        formData.append('topicName', project.meta.topicName);
-        formData.append('chunkIndex', String(chunkIndex));
-        formData.append('totalChunks', String(totalChunks));
-        formData.append('uploadId', uploadId);
-        formData.append('video', chunkBlob, `${project.meta.topicName}.webm`);
+          const formData = new FormData();
+          formData.append('topicName', activeProject.meta.topicName);
+          formData.append('uploadId', uploadId);
+          formData.append('fileType', fileType);
+          formData.append('videoExt', videoExt);
+          formData.append('chunkIndex', String(chunkIndex));
+          formData.append('totalChunks', String(totalChunks));
+          if (isLast && finalizeOnLast) {
+            formData.append('finalize', '1');
+          }
+          formData.append('video', chunkBlob, `${activeProject.meta.topicName}.${fileType}`);
 
-        const saveRes = await fetch('/api/out/save-video', {
-          method: 'POST',
-          body: formData,
-        });
-        const rawText = await saveRes.text();
-        let parsed: SaveVideoResponse | null = null;
-        try {
-          parsed = JSON.parse(rawText) as SaveVideoResponse;
-        } catch {
-          serverSaveFailedReason = `Server returned HTTP ${saveRes.status}`;
-          break;
+          const saveRes = await fetch('/api/out/save-video', {
+            method: 'POST',
+            body: formData,
+          });
+          const rawText = await saveRes.text();
+          let parsed: SaveVideoResponse | null = null;
+          try {
+            parsed = JSON.parse(rawText) as SaveVideoResponse;
+          } catch {
+            serverSaveFailedReason = `Server returned HTTP ${saveRes.status}`;
+            return null;
+          }
+
+          if (!saveRes.ok) {
+            serverSaveFailedReason = parsed?.error || `Server returned HTTP ${saveRes.status}`;
+            return null;
+          }
+          lastResponse = parsed;
         }
+        return lastResponse;
+      };
 
-        if (!saveRes.ok) {
-          serverSaveFailedReason = parsed?.error || `Server returned HTTP ${saveRes.status}`;
-          break;
-        }
-        saveData = parsed;
-      }
+      const videoResult = await uploadChunks(videoBlob, 'video', false);
+      const saveData = videoResult ? await uploadChunks(audioWavBlob, 'audio', true) : null;
 
       if (saveData?.ok && saveData.downloadUrl) {
         const a = document.createElement('a');
         a.href = saveData.downloadUrl;
-        a.download = `${project.meta.topicName}-video.mp4`;
+        a.download = `${activeProject.meta.topicName}-video.mp4`;
         a.click();
-        await refreshOutFiles(project.meta.topicName);
+        await refreshOutFiles(activeProject.meta.topicName);
         setExportMessage(
           `Saved ${saveData.relativePath} (${((saveData.sizeBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB)`
         );
       } else {
-        const url = URL.createObjectURL(blob);
+        const url = URL.createObjectURL(videoBlob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${project.meta.topicName}-1080x1920.webm`;
+        a.download = `${activeProject.meta.topicName}-1080x1920.${videoExt}`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
         setExportMessage(
-          `Downloaded ${project.meta.topicName}-1080x1920.webm (${serverSaveFailedReason || 'server MP4 save skipped'})`
+          `Downloaded video (${serverSaveFailedReason || 'server MP4 save skipped'})`
         );
       }
     } catch (err) {
