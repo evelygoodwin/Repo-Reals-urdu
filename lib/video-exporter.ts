@@ -1,6 +1,14 @@
 import { FPS } from './sendcms-preset';
 import { scheduleSfxAtTime } from './audio-engine';
+import { scheduleBgmTrack } from './bgm-presets';
 import { TimelinePlan, VIDEO_HEIGHT, VIDEO_WIDTH } from './video-renderer';
+
+export interface MasterAudioMixOptions {
+  bgmBuffer?: AudioBuffer | null;
+  voiceVolume?: number;
+  musicVolume?: number;
+  autoDuck?: boolean;
+}
 
 export function encodeAudioBufferToWavBlob(audioBuffer: AudioBuffer): Blob {
   const numChannels = audioBuffer.numberOfChannels;
@@ -50,33 +58,58 @@ export function encodeAudioBufferToWavBlob(audioBuffer: AudioBuffer): Blob {
 }
 
 /**
- * Renders the entire master soundtrack (per-scene voices placed at st.voiceStartFrame + SFX cues)
+ * Renders the entire master soundtrack (per-scene voices placed at st.voiceStartFrame + SFX cues + optional looping BGM)
  * offline in sample-exact time, completely immune to UI/CPU frame-rate drift.
  */
 export async function renderOfflineMasterAudioWav(
   timeline: TimelinePlan,
-  audioBuffers: Record<number, AudioBuffer>
+  audioBuffers: Record<number, AudioBuffer>,
+  options: MasterAudioMixOptions = {}
 ): Promise<Blob> {
   const sampleRate = 48000;
   const totalSec = Math.max(0.5, timeline.totalFrames / FPS);
   const totalSamples = Math.max(1, Math.ceil(totalSec * sampleRate));
   const offlineCtx = new OfflineAudioContext(2, totalSamples, sampleRate);
 
+  const voiceLevel = options.voiceVolume ?? 1;
+  const musicLevel = options.musicVolume ?? 0.25;
+  const autoDuck = options.autoDuck ?? true;
+
   const masterGain = offlineCtx.createGain();
   masterGain.gain.setValueAtTime(1, 0);
   masterGain.connect(offlineCtx.destination);
+
+  const voiceGain = offlineCtx.createGain();
+  voiceGain.gain.setValueAtTime(voiceLevel, 0);
+  voiceGain.connect(masterGain);
 
   for (const st of timeline.scenes) {
     const buffer = audioBuffers[st.index];
     if (!buffer) continue;
     const src = offlineCtx.createBufferSource();
     src.buffer = buffer;
-    src.connect(masterGain);
+    src.connect(voiceGain);
     src.start(st.voiceStartFrame / FPS);
   }
 
   for (const cue of timeline.sfxCues) {
     scheduleSfxAtTime(offlineCtx, masterGain, cue.sound, cue.frame / FPS, cue.gain);
+  }
+
+  if (options.bgmBuffer && musicLevel > 0.001) {
+    const musicGain = offlineCtx.createGain();
+    musicGain.gain.setValueAtTime(musicLevel, 0);
+    musicGain.connect(masterGain);
+    scheduleBgmTrack({
+      ctx: offlineCtx,
+      musicVolumeGain: musicGain,
+      bgmBuffer: options.bgmBuffer,
+      timeline,
+      startFrame: 0,
+      anchorTimeSec: 0,
+      autoDuck,
+      fps: FPS,
+    });
   }
 
   const rendered = await offlineCtx.startRendering();

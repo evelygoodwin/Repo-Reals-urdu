@@ -4,6 +4,22 @@ export type VoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 
 export type VideoThemeId = 'studio' | 'minimalist' | 'cyberpunk' | 'soft';
 
+export type BgmTrackId =
+  | 'none'
+  | 'ambient-tech'
+  | 'lofi-chill'
+  | 'upbeat-modern'
+  | 'cinematic-rise'
+  | 'custom';
+
+export interface AudioMixSettings {
+  trackId: BgmTrackId;
+  customTrackName?: string;
+  voiceVolume: number; // 0 to 1.5 (1 = 100%)
+  musicVolume: number; // 0 to 1 (0.25 = 25%)
+  autoDuck: boolean;
+}
+
 export interface RepoFact {
   fact: string;
   detail: string;
