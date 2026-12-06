@@ -12,8 +12,16 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  ChevronLeft,
+  ChevronRight,
+  Square,
 } from 'lucide-react';
-import { RepoVideoProject, VideoThemeId, VideoTransitionId } from '@/lib/video-types';
+import {
+  CaptionStyleSettings,
+  RepoVideoProject,
+  VideoThemeId,
+  VideoTransitionId,
+} from '@/lib/video-types';
 import {
   LoadedMedia,
   TimelinePlan,
@@ -28,6 +36,7 @@ interface VideoPreviewStageProps {
   timeline: TimelinePlan;
   currentFrame: number;
   isPlaying: boolean;
+  playingSegmentIndex: number | null;
   isMuted: boolean;
   isGeneratingAudio: boolean;
   audioProgressLabel: string;
@@ -37,9 +46,11 @@ interface VideoPreviewStageProps {
   channelName: string;
   themeId: VideoThemeId;
   transitionId: VideoTransitionId;
+  captionStyle: CaptionStyleSettings;
   hasAllAudio: boolean;
   mediaVersion: number;
   onTogglePlay: () => void;
+  onPreviewSegment: (sceneIndex: number) => void;
   onSeekFrame: (frame: number) => void;
   onReset: () => void;
   onToggleMute: () => void;
@@ -52,6 +63,7 @@ export function VideoPreviewStage({
   timeline,
   currentFrame,
   isPlaying,
+  playingSegmentIndex,
   isMuted,
   isGeneratingAudio,
   audioProgressLabel,
@@ -61,9 +73,11 @@ export function VideoPreviewStage({
   channelName,
   themeId,
   transitionId,
+  captionStyle,
   hasAllAudio,
   mediaVersion,
   onTogglePlay,
+  onPreviewSegment,
   onSeekFrame,
   onReset,
   onToggleMute,
@@ -105,7 +119,8 @@ export function VideoPreviewStage({
       channelName,
       mediaRef.current,
       themeId,
-      transitionId
+      transitionId,
+      captionStyle
     );
   }, [
     project,
@@ -114,6 +129,7 @@ export function VideoPreviewStage({
     channelName,
     themeId,
     transitionId,
+    captionStyle,
     mediaRef,
     mediaVersion,
     fontsLoadedTick,
@@ -175,6 +191,19 @@ export function VideoPreviewStage({
     timeline.scenes.find(
       (s) => currentFrame >= s.startFrame && currentFrame < s.startFrame + s.durationFrames
     ) || timeline.scenes[0];
+  const activeIdx = activeScene?.index ?? 0;
+  const activeSceneMeta = project.scenes[activeIdx];
+  const isSegmentActive = playingSegmentIndex === activeIdx && isPlaying;
+  const segElapsedSec = activeScene
+    ? Math.max(0, (currentFrame - activeScene.startFrame) / FPS).toFixed(1)
+    : '0.0';
+  const segDurationSec = activeScene ? (activeScene.durationFrames / FPS).toFixed(1) : '0.0';
+
+  const handleStepScene = (delta: number) => {
+    const targetIdx = Math.max(0, Math.min(timeline.scenes.length - 1, activeIdx + delta));
+    const targetStart = timeline.scenes[targetIdx]?.startFrame ?? 0;
+    onSeekFrame(targetStart);
+  };
 
   return (
     <div
@@ -192,7 +221,7 @@ export function VideoPreviewStage({
           className="relative rounded-2xl overflow-hidden border border-slate-700/70 bg-[#070e19] shadow-2xl"
           style={{
             aspectRatio: '9 / 16',
-            height: isFullscreen ? 'calc(100vh - 220px)' : 'min(64vh, 620px)',
+            height: isFullscreen ? 'calc(100vh - 260px)' : 'min(62vh, 600px)',
             maxWidth: '100%',
           }}
         >
@@ -227,18 +256,43 @@ export function VideoPreviewStage({
         </div>
       </div>
 
-      {/* Transport, Scrubber & Export Dock (fully responsive, zero overflow) */}
+      {/* Transport, Segment Player, Scrubber & Export Dock */}
       <div
         className={`w-full ${
           isFullscreen ? 'max-w-[560px]' : 'max-w-[440px]'
         } bg-[#111827] border border-slate-800 rounded-xl p-3.5 sm:p-4 flex flex-col gap-3`}
       >
         <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-          <span className="font-mono tabular-nums text-slate-200 whitespace-nowrap">
-            Scene 0{(activeScene?.index ?? 0) + 1} / 0{project.scenes.length}
-          </span>
-          <span className="font-mono tabular-nums whitespace-nowrap">
-            {currentSec}s / {totalSec}s <span className="hidden sm:inline">· 1080x1920</span> · 30fps
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => handleStepScene(-1)}
+              disabled={activeIdx <= 0 || isGeneratingAudio || isExporting}
+              title="Previous scene segment"
+              aria-label="Previous scene segment"
+              className="p-1 rounded border border-slate-800 bg-[#0B0F17] text-slate-300 hover:text-white hover:border-slate-700 disabled:opacity-40 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono tabular-nums text-slate-200 whitespace-nowrap truncate">
+              Scene 0{activeIdx + 1} / 0{project.scenes.length}
+              {activeSceneMeta ? ` · ${activeSceneMeta.label}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleStepScene(1)}
+              disabled={activeIdx >= timeline.scenes.length - 1 || isGeneratingAudio || isExporting}
+              title="Next scene segment"
+              aria-label="Next scene segment"
+              className="p-1 rounded border border-slate-800 bg-[#0B0F17] text-slate-300 hover:text-white hover:border-slate-700 disabled:opacity-40 cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
+            {playingSegmentIndex !== null
+              ? `Seg ${segElapsedSec}s / ${segDurationSec}s`
+              : `${currentSec}s / ${totalSec}s · 30fps`}
           </span>
         </div>
 
@@ -252,17 +306,50 @@ export function VideoPreviewStage({
           className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
         />
 
-        {/* Playback + Utility Icons */}
+        {/* Segment Preview + Full Playback Controls */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={onTogglePlay}
-            disabled={isGeneratingAudio || isExporting}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-teal-400 text-slate-950 font-semibold text-xs hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer min-h-[40px]"
-          >
-            {isPlaying ? <Pause className="w-4 h-4 shrink-0" /> : <Play className="w-4 h-4 shrink-0" />}
-            <span>{isPlaying ? 'Pause' : hasAllAudio ? 'Play Video' : 'Generate Voice & Play'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">
+            <button
+              type="button"
+              onClick={onTogglePlay}
+              disabled={isGeneratingAudio || isExporting}
+              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg bg-teal-400 text-slate-950 font-semibold text-xs hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer min-h-[38px]"
+            >
+              {isPlaying && playingSegmentIndex === null ? (
+                <Pause className="w-4 h-4 shrink-0" />
+              ) : (
+                <Play className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {isPlaying && playingSegmentIndex === null
+                  ? 'Pause'
+                  : hasAllAudio
+                    ? 'Play Full'
+                    : 'Generate & Play'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onPreviewSegment(activeIdx)}
+              disabled={isGeneratingAudio || isExporting}
+              title={`Watch Scene 0${activeIdx + 1} with synced audio & captions`}
+              className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer min-h-[38px] ${
+                isSegmentActive
+                  ? 'bg-amber-400/15 border-amber-400 text-amber-200 hover:bg-amber-400/25'
+                  : 'bg-[#0B0F17] border-slate-700 text-slate-100 hover:bg-slate-800'
+              }`}
+            >
+              {isSegmentActive ? (
+                <Square className="w-3.5 h-3.5 fill-current shrink-0" />
+              ) : (
+                <Play className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+              )}
+              <span>
+                {isSegmentActive ? 'Stop Segment' : `Preview Scene 0${activeIdx + 1}`}
+              </span>
+            </button>
+          </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
             <button
@@ -271,7 +358,7 @@ export function VideoPreviewStage({
               disabled={isGeneratingAudio || isExporting}
               title="Reset to frame 0"
               aria-label="Reset to frame 0"
-              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
+              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
             </button>
@@ -281,7 +368,7 @@ export function VideoPreviewStage({
               onClick={onToggleMute}
               title={isMuted ? 'Unmute audio' : 'Mute audio'}
               aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
-              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
+              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
             >
               {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
@@ -291,7 +378,7 @@ export function VideoPreviewStage({
               onClick={handleToggleFullscreen}
               title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen preview'}
               aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen preview'}
-              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
+              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
             >
               {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
@@ -302,7 +389,7 @@ export function VideoPreviewStage({
               disabled={isExporting}
               title="Save current frame PNG"
               aria-label="Save current frame PNG"
-              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
+              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
             >
               <Camera className="w-4 h-4" />
             </button>

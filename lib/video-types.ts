@@ -6,6 +6,15 @@ export type VideoThemeId = 'studio' | 'minimalist' | 'cyberpunk' | 'soft';
 
 export type VideoTransitionId = 'fade' | 'slide' | 'zoom' | 'dissolve';
 
+export type CaptionFontWeight = 400 | 600 | 700 | 800;
+
+export interface CaptionStyleSettings {
+  fontSize: number; // 26 to 44 px on 1080x1920 canvas
+  color: string;
+  fontWeight: CaptionFontWeight;
+  showFactOverlays: boolean;
+}
+
 export type BgmTrackId =
   | 'none'
   | 'ambient-tech'

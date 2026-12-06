@@ -359,6 +359,7 @@ export function scheduleBgmTrack(params: {
   bgmBuffer: AudioBuffer;
   timeline: TimelinePlan;
   startFrame: number;
+  stopFrame?: number;
   anchorTimeSec: number;
   autoDuck: boolean;
   fps: number;
@@ -369,12 +370,14 @@ export function scheduleBgmTrack(params: {
     bgmBuffer,
     timeline,
     startFrame,
+    stopFrame,
     anchorTimeSec,
     autoDuck,
     fps,
   } = params;
 
-  const totalSec = Math.max(0.2, timeline.totalFrames / fps);
+  const endFrame = stopFrame !== undefined ? Math.min(timeline.totalFrames, stopFrame + 1) : timeline.totalFrames;
+  const totalSec = Math.max(0.2, endFrame / fps);
   const startSec = Math.max(0, startFrame / fps);
   const remainingSec = Math.max(0.05, totalSec - startSec);
   const loopOffset = startSec % Math.max(0.05, bgmBuffer.duration);
@@ -385,8 +388,11 @@ export function scheduleBgmTrack(params: {
 
   // Fade envelope node (independent of duckGain so ramps never collide)
   const fadeGain = ctx.createGain();
-  const fadeInDuration = 0.7;
-  if (startSec < fadeInDuration) {
+  const fadeInDuration = stopFrame !== undefined ? 0.25 : 0.7;
+  if (stopFrame !== undefined) {
+    fadeGain.gain.setValueAtTime(0.001, anchorTimeSec);
+    fadeGain.gain.linearRampToValueAtTime(1, anchorTimeSec + Math.min(fadeInDuration, remainingSec * 0.25));
+  } else if (startSec < fadeInDuration) {
     const initialLevel = Math.max(0.001, startSec / fadeInDuration);
     fadeGain.gain.setValueAtTime(initialLevel, anchorTimeSec);
     fadeGain.gain.linearRampToValueAtTime(1, anchorTimeSec + (fadeInDuration - startSec));
@@ -394,9 +400,8 @@ export function scheduleBgmTrack(params: {
     fadeGain.gain.setValueAtTime(1, anchorTimeSec);
   }
 
-  const fadeOutDuration = Math.min(1.2, totalSec * 0.2);
-  const fadeOutStartGlobal = Math.max(startSec, totalSec - fadeOutDuration);
-  const fadeOutAnchor = anchorTimeSec + Math.max(0, fadeOutStartGlobal - startSec);
+  const fadeOutDuration = Math.min(stopFrame !== undefined ? 0.35 : 1.2, remainingSec * 0.25);
+  const fadeOutAnchor = anchorTimeSec + Math.max(0, remainingSec - fadeOutDuration);
   fadeGain.gain.setValueAtTime(1, fadeOutAnchor);
   fadeGain.gain.linearRampToValueAtTime(0.0001, anchorTimeSec + remainingSec);
 
@@ -418,7 +423,7 @@ export function scheduleBgmTrack(params: {
     for (const st of timeline.scenes) {
       const voiceStartGlobal = st.voiceStartFrame / fps;
       const voiceEndGlobal = (st.voiceStartFrame + st.speechFrames) / fps;
-      if (voiceEndGlobal <= startSec) continue;
+      if (voiceEndGlobal <= startSec || voiceStartGlobal >= totalSec) continue;
 
       const duckDownStartGlobal = Math.max(startSec, voiceStartGlobal - 0.22);
       const duckDownStartAnchor = anchorTimeSec + Math.max(0, duckDownStartGlobal - startSec);

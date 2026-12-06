@@ -1,4 +1,10 @@
-import { CaptionTiming, RepoVideoProject, VideoThemeId, VideoTransitionId } from './video-types';
+import {
+  CaptionStyleSettings,
+  CaptionTiming,
+  RepoVideoProject,
+  VideoThemeId,
+  VideoTransitionId,
+} from './video-types';
 import {
   FPS,
   INTRO_LEAD_FRAMES,
@@ -7,6 +13,10 @@ import {
   TRANSITION_OUT_FRAMES,
 } from './sendcms-preset';
 import { filterSfxCues, SfxCue } from './audio-engine';
+import {
+  DEFAULT_CAPTION_STYLE,
+  formatFactOverlayForScene,
+} from './caption-engine';
 
 export const VIDEO_WIDTH = 1080;
 export const VIDEO_HEIGHT = 1920;
@@ -444,7 +454,8 @@ function drawSceneLayer(
   media: LoadedMedia,
   sceneAlpha: number,
   tx: number,
-  scale: number
+  scale: number,
+  captionStyle: CaptionStyleSettings
 ): void {
   if (sceneAlpha <= 0.005) return;
   const scene = project.scenes[sceneTiming.index];
@@ -892,6 +903,46 @@ function drawSceneLayer(
   }
 
   // 5. SubtitleBox (synced strictly to voiceLocalFrame so captions start when voice starts and clear before transition out)
+  // 4.5 Auto-Formatted Grounded Fact Overlay (auto-captioning engine)
+  const factOverlay = captionStyle.showFactOverlays
+    ? formatFactOverlayForScene(project, sceneTiming.index)
+    : null;
+  if (factOverlay) {
+    const pFact =
+      sceneTiming.index === 0
+        ? 1
+        : spring(localFrame, Math.min(sceneTiming.voiceDelayFrames + 4, 14), 14);
+    ctx.save();
+    ctx.globalAlpha = sceneAlpha * pFact;
+    const boxX = 88;
+    const boxW = VIDEO_WIDTH - 176;
+    const boxY = 1418;
+    const boxH = 74;
+
+    roundRectPath(ctx, boxX, boxY, boxW, boxH, 16);
+    ctx.fillStyle = theme.cardBg;
+    ctx.fill();
+    ctx.strokeStyle = theme.cardHighlightBorder;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 20px "JetBrains Mono", monospace';
+    ctx.fillStyle = theme.accent;
+    ctx.fillText(factOverlay.kicker, boxX + 24, boxY + 22, boxW - 48);
+
+    const overlayFontSize = clamp(Math.round(captionStyle.fontSize * 0.7), 22, 30);
+    ctx.font = `${captionStyle.fontWeight} ${overlayFontSize}px "DM Sans", sans-serif`;
+    ctx.fillStyle =
+      captionStyle.color && theme.bg !== '#F8FAFC'
+        ? captionStyle.color
+        : theme.heading;
+    ctx.fillText(factOverlay.text, boxX + 24, boxY + 50, boxW - 48);
+    ctx.restore();
+  }
+
+  // 5. SubtitleBox (synced strictly to voiceLocalFrame with persistent user font size/color/weight)
   const voiceLocalFrame = localFrame - sceneTiming.voiceDelayFrames;
   const activeChunk =
     voiceLocalFrame >= 0 && voiceLocalFrame <= sceneTiming.speechFrames + 2
@@ -908,18 +959,22 @@ function drawSceneLayer(
     const subFontFamily = isUrdu
       ? getUrduFontFamily()
       : '"Plus Jakarta Sans", sans-serif';
-    const subWeight = isUrdu ? '700' : '800';
-    let subFontSize = isUrdu ? 35 : 37;
+    const subWeight = String(captionStyle.fontWeight || 700);
+    let subFontSize = clamp(
+      isUrdu ? captionStyle.fontSize : captionStyle.fontSize + 1,
+      24,
+      46
+    );
     ctx.font = `${subWeight} ${subFontSize}px ${subFontFamily}`;
-    while (ctx.measureText(activeChunk).width > VIDEO_WIDTH - 160 && subFontSize > 24) {
+    while (ctx.measureText(activeChunk).width > VIDEO_WIDTH - 160 && subFontSize > 22) {
       subFontSize -= 1;
       ctx.font = `${subWeight} ${subFontSize}px ${subFontFamily}`;
     }
     const textW = ctx.measureText(activeChunk).width;
-    const pillW = Math.min(VIDEO_WIDTH - 96, textW + 72);
-    const pillH = isUrdu ? 96 : 88;
+    const pillW = Math.min(VIDEO_WIDTH - 96, textW + 76);
+    const pillH = Math.max(isUrdu ? 92 : 84, Math.round(subFontSize * 2.45));
     const pillX = (VIDEO_WIDTH - pillW) / 2;
-    const pillY = isUrdu ? 1516 : 1520;
+    const pillY = captionStyle.showFactOverlays ? 1510 : 1516;
 
     roundRectPath(ctx, pillX, pillY, pillW, pillH, 60);
     ctx.fillStyle = theme.subtitleBg;
@@ -929,7 +984,7 @@ function drawSceneLayer(
     ctx.stroke();
 
     ctx.direction = isUrdu ? 'rtl' : 'ltr';
-    ctx.fillStyle = theme.subtitleText;
+    ctx.fillStyle = captionStyle.color || theme.subtitleText;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(
@@ -963,7 +1018,8 @@ export function renderVideoFrame(
   channelName: string,
   media: LoadedMedia,
   themeId: VideoThemeId = 'studio',
-  defaultTransition: VideoTransitionId = 'fade'
+  defaultTransition: VideoTransitionId = 'fade',
+  captionStyle: CaptionStyleSettings = DEFAULT_CAPTION_STYLE
 ): void {
   const theme = VIDEO_THEMES[themeId] ?? VIDEO_THEMES.studio;
   const safeFrame = clamp(globalFrame, 0, Math.max(0, timeline.totalFrames - 1));
@@ -1071,7 +1127,8 @@ export function renderVideoFrame(
           media,
           clamp(1 - e),
           0,
-          1 + e * 0.03
+          1 + e * 0.03,
+          captionStyle
         );
       }
       inAlpha = e;
@@ -1117,7 +1174,8 @@ export function renderVideoFrame(
     media,
     sceneAlpha,
     sceneTx,
-    sceneScale
+    sceneScale,
+    captionStyle
   );
 
   // 7. Global Progress Bar at bottom: 190 (y = 1730)

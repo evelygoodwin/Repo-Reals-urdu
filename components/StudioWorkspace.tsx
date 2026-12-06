@@ -17,11 +17,15 @@ import {
   Palette,
   Play,
   RefreshCw,
+  RotateCcw,
+  Save,
   Search,
   Sliders,
+  Sparkles,
   Square,
   Star,
   Terminal,
+  Type,
   Upload,
   Volume2,
   X,
@@ -29,11 +33,17 @@ import {
 import { FPS, SENDCMS_PROJECT } from '@/lib/sendcms-preset';
 import {
   BgmTrackId,
+  CaptionFontWeight,
+  CaptionStyleSettings,
   RepoVideoProject,
   VideoThemeId,
   VideoTransitionId,
   VoiceName,
 } from '@/lib/video-types';
+import {
+  DEFAULT_CAPTION_STYLE,
+  formatFactsIntoSceneCaptions,
+} from '@/lib/caption-engine';
 import {
   LoadedMedia,
   VIDEO_HEIGHT,
@@ -55,6 +65,41 @@ import { ExportModal, ExportModalState } from './ExportModal';
 import { VideoPreviewStage } from './VideoPreviewStage';
 
 type WorkspaceTab = 'preview' | 'script' | 'facts' | 'setup';
+
+const AUTOSAVE_STORAGE_KEY = 'reporeel_studio_autosave_v1';
+
+interface StudioAutosaveSnapshot {
+  version: 1;
+  savedAt: string;
+  repoInput: string;
+  activeTab: WorkspaceTab;
+  channelName: string;
+  voiceName: VoiceName;
+  pitchSemitones: number;
+  themeId: VideoThemeId;
+  transitionId: VideoTransitionId;
+  bgmTrackId: BgmTrackId;
+  voiceVolume: number;
+  musicVolume: number;
+  autoDuckMusic: boolean;
+  captionStyle: CaptionStyleSettings;
+  project: RepoVideoProject;
+}
+
+const CAPTION_COLOR_PRESETS: Array<{ label: string; hex: string }> = [
+  { label: 'Crisp White', hex: '#F8FAFC' },
+  { label: 'Studio Teal', hex: '#5EEAD4' },
+  { label: 'Warm Amber', hex: '#FDE047' },
+  { label: 'Neon Rose', hex: '#F9A8D4' },
+  { label: 'Sky Blue', hex: '#93C5FD' },
+];
+
+const CAPTION_WEIGHT_OPTIONS: Array<{ value: CaptionFontWeight; label: string }> = [
+  { value: 400, label: 'Regular' },
+  { value: 600, label: 'SemiBold' },
+  { value: 700, label: 'Bold' },
+  { value: 800, label: 'ExtraBold' },
+];
 
 const VOICES: Array<{ id: VoiceName; tone: string }> = [
   { id: 'Kore', tone: 'Balanced' },
@@ -107,6 +152,12 @@ export function StudioWorkspace() {
   const [appliedPitch, setAppliedPitch] = useState<number>(0);
   const [themeId, setThemeId] = useState<VideoThemeId>('studio');
   const [transitionId, setTransitionId] = useState<VideoTransitionId>('fade');
+  const [captionStyle, setCaptionStyle] = useState<CaptionStyleSettings>(DEFAULT_CAPTION_STYLE);
+
+  // Auto-save state (persists to localStorage every 30s)
+  const [lastAutosavedAt, setLastAutosavedAt] = useState<string | null>(null);
+  const [autosaveStatus, setAutosaveStatus] = useState<string | null>(null);
+  const hasRestoredAutosaveRef = useRef(false);
 
   // Background music & volume balance state
   const [bgmTrackId, setBgmTrackId] = useState<BgmTrackId>('none');
@@ -140,6 +191,11 @@ export function StudioWorkspace() {
   // Playback state
   const [currentFrame, setCurrentFrame] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playingSegmentIndex, setPlayingSegmentIndex] = useState<number | null>(null);
+  const playingSegmentEndFrameRef = useRef<number | null>(null);
+  const playStartTimeRef = useRef<number>(0);
+  const playStartFrameRef = useRef<number>(0);
+  const playAudioCtxAnchorRef = useRef<{ audioStartSec: number; startFrame: number } | null>(null);
   const [playbackEpoch, setPlaybackEpoch] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
 
@@ -157,6 +213,169 @@ export function StudioWorkspace() {
   // Loaded media for Canvas renderer
   const mediaRef = useRef<LoadedMedia>({ ownerImg: null, cardImg: null });
   const [mediaTick, setMediaTick] = useState(0);
+
+  // Restore draft from localStorage cleanly after mount (avoids SSR hydration mismatch)
+  useEffect(() => {
+    let active = true;
+    try {
+      const raw = window.localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<StudioAutosaveSnapshot>;
+      if (!parsed || !parsed.project || !Array.isArray(parsed.project.scenes) || !parsed.project.meta) {
+        return;
+      }
+      hasRestoredAutosaveRef.current = true;
+      const restoredProject = parsed.project;
+      queueMicrotask(() => {
+        if (!active) return;
+        setProject(restoredProject);
+        if (typeof parsed.repoInput === 'string') setRepoInput(parsed.repoInput);
+        if (parsed.activeTab) setActiveTab(parsed.activeTab);
+        if (typeof parsed.channelName === 'string') setChannelName(parsed.channelName);
+        if (parsed.voiceName) setVoiceName(parsed.voiceName);
+        if (typeof parsed.pitchSemitones === 'number' && Number.isFinite(parsed.pitchSemitones)) {
+          setPitchSemitones(parsed.pitchSemitones);
+        }
+        if (parsed.themeId) setThemeId(parsed.themeId);
+        if (parsed.transitionId) setTransitionId(parsed.transitionId);
+        if (parsed.bgmTrackId && parsed.bgmTrackId !== 'custom') {
+          setBgmTrackId(parsed.bgmTrackId);
+        }
+        if (typeof parsed.voiceVolume === 'number') setVoiceVolume(parsed.voiceVolume);
+        if (typeof parsed.musicVolume === 'number') setMusicVolume(parsed.musicVolume);
+        if (typeof parsed.autoDuckMusic === 'boolean') setAutoDuckMusic(parsed.autoDuckMusic);
+        if (parsed.captionStyle) {
+          setCaptionStyle({
+            ...DEFAULT_CAPTION_STYLE,
+            ...parsed.captionStyle,
+          });
+        }
+        if (typeof parsed.savedAt === 'string') {
+          setLastAutosavedAt(parsed.savedAt);
+          setAutosaveStatus('Restored auto-saved draft');
+        }
+      });
+    } catch {
+      // ignore corrupted localStorage snapshot
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const latestSnapshotRef = useRef<Omit<StudioAutosaveSnapshot, 'version' | 'savedAt'>>({
+    repoInput,
+    activeTab,
+    channelName,
+    voiceName,
+    pitchSemitones,
+    themeId,
+    transitionId,
+    bgmTrackId,
+    voiceVolume,
+    musicVolume,
+    autoDuckMusic,
+    captionStyle,
+    project,
+  });
+
+  useEffect(() => {
+    latestSnapshotRef.current = {
+      repoInput,
+      activeTab,
+      channelName,
+      voiceName,
+      pitchSemitones,
+      themeId,
+      transitionId,
+      bgmTrackId,
+      voiceVolume,
+      musicVolume,
+      autoDuckMusic,
+      captionStyle,
+      project,
+    };
+  }, [
+    repoInput,
+    activeTab,
+    channelName,
+    voiceName,
+    pitchSemitones,
+    themeId,
+    transitionId,
+    bgmTrackId,
+    voiceVolume,
+    musicVolume,
+    autoDuckMusic,
+    captionStyle,
+    project,
+  ]);
+
+  const persistAutosaveSnapshot = useCallback((reason: 'auto' | 'manual' | 'unload' = 'auto') => {
+    try {
+      const nowIso = new Date().toISOString();
+      const snap: StudioAutosaveSnapshot = {
+        version: 1,
+        savedAt: nowIso,
+        ...latestSnapshotRef.current,
+        bgmTrackId:
+          latestSnapshotRef.current.bgmTrackId === 'custom'
+            ? 'none'
+            : latestSnapshotRef.current.bgmTrackId,
+      };
+      window.localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(snap));
+      if (reason !== 'unload') {
+        setLastAutosavedAt(nowIso);
+        setAutosaveStatus(reason === 'manual' ? 'Saved manually' : 'Auto-saved');
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  // Periodic 30-second auto-save + page unload safety save
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      persistAutosaveSnapshot('auto');
+    }, 30_000);
+    const onBeforeUnload = () => {
+      persistAutosaveSnapshot('unload');
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [persistAutosaveSnapshot]);
+
+  const handleResetDraft = () => {
+    setIsPlaying(false);
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
+    playAudioCtxAnchorRef.current = null;
+    stopActiveAudio();
+    try {
+      window.localStorage.removeItem(AUTOSAVE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    hasRestoredAutosaveRef.current = false;
+    setProject(SENDCMS_PROJECT);
+    setRepoInput('https://github.com/DashingMZA/sendcms');
+    setChannelName('SENDCMS REEL');
+    setVoiceName('Kore');
+    setPitchSemitones(0);
+    setThemeId('studio');
+    setTransitionId('fade');
+    setBgmTrackId('none');
+    setVoiceVolume(1.0);
+    setMusicVolume(0.25);
+    setAutoDuckMusic(true);
+    setCaptionStyle(DEFAULT_CAPTION_STYLE);
+    setCurrentFrame(0);
+    setLastAutosavedAt(null);
+    setAutosaveStatus('Draft reset');
+  };
 
   const refreshOutFiles = useCallback(async (topicName: string) => {
     try {
@@ -190,7 +409,7 @@ export function StudioWorkspace() {
           data.captionTimings && typeof data.captionTimings === 'object'
             ? (data.captionTimings as Record<string, Array<{ startSec: number; endSec: number }>>)
             : null;
-        if (savedCaptionTimings) {
+        if (savedCaptionTimings && !hasRestoredAutosaveRef.current) {
           setProject((prev) => ({
             ...prev,
             scenes: prev.scenes.map((s) =>
@@ -236,8 +455,10 @@ export function StudioWorkspace() {
           setSceneAudioBase64((prev) => ({ ...loadedBase64, ...prev }));
           setSceneAudioDurations((prev) => ({ ...loadedDurations, ...prev }));
           if (typeof data.pitchSemitones === 'number' && Number.isFinite(data.pitchSemitones)) {
-            setPitchSemitones(data.pitchSemitones);
             setAppliedPitch(data.pitchSemitones);
+            if (!hasRestoredAutosaveRef.current) {
+              setPitchSemitones(data.pitchSemitones);
+            }
           }
         }
       })
@@ -598,10 +819,7 @@ export function StudioWorkspace() {
     ]
   );
 
-  // Schedule audio + drive animation frames synced directly to AudioContext clock
-  const playStartTimeRef = useRef<number>(0);
-  const playStartFrameRef = useRef<number>(0);
-  const playAudioCtxAnchorRef = useRef<{ audioStartSec: number; startFrame: number } | null>(null);
+  // Track total frames in ref for synchronized animation loop
   const totalFramesRef = useRef<number>(timeline.totalFrames);
   useEffect(() => {
     totalFramesRef.current = timeline.totalFrames;
@@ -612,7 +830,8 @@ export function StudioWorkspace() {
       startFrame: number,
       activeTimeline = timeline,
       overrideMuted?: boolean,
-      overrideAutoDuck?: boolean
+      overrideAutoDuck?: boolean,
+      stopAtFrame?: number
     ) => {
       stopBgmAudition();
       stopActiveAudio();
@@ -637,20 +856,29 @@ export function StudioWorkspace() {
       liveVoiceGainRef.current = voiceGain;
       activeNodesRef.current.push(voiceGain);
 
-      // Schedule each scene's TTS AudioBuffer at voiceStartFrame (after transition-in completes)
+      // Schedule each scene's TTS AudioBuffer at voiceStartFrame (clamped to segment boundary if previewing a single segment)
       for (const st of activeTimeline.scenes) {
         const buffer = audioBuffersRef.current[st.index];
         if (!buffer) continue;
         const voiceEndFrame = st.voiceStartFrame + st.speechFrames;
         if (voiceEndFrame <= startFrame) continue;
+        if (stopAtFrame !== undefined && st.voiceStartFrame > stopAtFrame) continue;
 
         const offsetSec = Math.max(0, (startFrame - st.voiceStartFrame) / FPS);
         const delaySec = Math.max(0, (st.voiceStartFrame - startFrame) / FPS);
+        const maxRemainingSec =
+          stopAtFrame !== undefined
+            ? Math.max(0.05, (stopAtFrame - Math.max(startFrame, st.voiceStartFrame) + 1) / FPS)
+            : undefined;
         if (offsetSec < buffer.duration) {
           const src = ctx.createBufferSource();
           src.buffer = buffer;
           src.connect(voiceGain);
-          src.start(now + delaySec, offsetSec);
+          if (maxRemainingSec !== undefined) {
+            src.start(now + delaySec, offsetSec, Math.min(buffer.duration - offsetSec, maxRemainingSec));
+          } else {
+            src.start(now + delaySec, offsetSec);
+          }
           activeNodesRef.current.push(src);
         }
       }
@@ -658,6 +886,7 @@ export function StudioWorkspace() {
       // Schedule SFX cues
       for (const cue of activeTimeline.sfxCues) {
         if (cue.frame < startFrame) continue;
+        if (stopAtFrame !== undefined && cue.frame > stopAtFrame) continue;
         const delaySec = (cue.frame - startFrame) / FPS;
         scheduleSfxAtTime(ctx, masterGain, cue.sound, now + delaySec, cue.gain);
       }
@@ -676,6 +905,7 @@ export function StudioWorkspace() {
           bgmBuffer: bgmBufferRef.current,
           timeline: activeTimeline,
           startFrame,
+          stopFrame: stopAtFrame,
           anchorTimeSec: now,
           autoDuck: overrideAutoDuck ?? autoDuckMusic,
           fps: FPS,
@@ -801,7 +1031,8 @@ export function StudioWorkspace() {
     const nextDuck = !autoDuckMusic;
     setAutoDuckMusic(nextDuck);
     if (isPlaying) {
-      schedulePlaybackFromFrame(currentFrame, timeline, undefined, nextDuck);
+      const segmentEnd = playingSegmentEndFrameRef.current ?? undefined;
+      schedulePlaybackFromFrame(currentFrame, timeline, undefined, nextDuck, segmentEnd);
       setPlaybackEpoch((e) => e + 1);
     }
   };
@@ -816,6 +1047,9 @@ export function StudioWorkspace() {
       const anchor = playAudioCtxAnchorRef.current;
       const ctx = audioCtxRef.current;
       const totalFrames = totalFramesRef.current;
+      const segEnd = playingSegmentEndFrameRef.current;
+      const stopLimit =
+        segEnd !== null ? Math.min(totalFrames - 1, segEnd) : totalFrames - 1;
 
       let nextFrame: number;
       if (anchor && ctx && ctx.state === 'running') {
@@ -826,9 +1060,11 @@ export function StudioWorkspace() {
         nextFrame = Math.floor(playStartFrameRef.current + elapsedSec * FPS);
       }
 
-      if (nextFrame >= totalFrames - 1) {
-        setCurrentFrame(totalFrames - 1);
+      if (nextFrame >= stopLimit) {
+        setCurrentFrame(stopLimit);
         setIsPlaying(false);
+        setPlayingSegmentIndex(null);
+        playingSegmentEndFrameRef.current = null;
         playAudioCtxAnchorRef.current = null;
         stopActiveAudio();
         return;
@@ -845,12 +1081,16 @@ export function StudioWorkspace() {
   const handleTogglePlay = async () => {
     if (isPlaying) {
       setIsPlaying(false);
+      setPlayingSegmentIndex(null);
+      playingSegmentEndFrameRef.current = null;
       playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
       return;
     }
 
     stopBgmAudition();
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
 
     const startFrom = currentFrame >= timeline.totalFrames - 2 ? 0 : currentFrame;
     if (startFrom !== currentFrame) {
@@ -908,16 +1148,97 @@ export function StudioWorkspace() {
     setIsPlaying(true);
   };
 
+  const handlePreviewSegment = async (sceneIndex: number) => {
+    if (isPlaying && playingSegmentIndex === sceneIndex) {
+      setIsPlaying(false);
+      setPlayingSegmentIndex(null);
+      playingSegmentEndFrameRef.current = null;
+      playAudioCtxAnchorRef.current = null;
+      stopActiveAudio();
+      return;
+    }
+
+    setIsPlaying(false);
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
+    playAudioCtxAnchorRef.current = null;
+    stopBgmAudition();
+    stopActiveAudio();
+
+    await resolveActiveBgmBuffer();
+
+    let updatedProject = project;
+    let updatedTimeline = timeline;
+    const durMap: Record<number, number> = {};
+    for (let i = 0; i < project.scenes.length; i++) {
+      const buf = audioBuffersRef.current[i];
+      if (buf) durMap[i] = buf.duration;
+    }
+
+    const needsSynth = !audioBuffersRef.current[sceneIndex];
+    if (needsSynth && !ttsError) {
+      const synthResult = await synthesizeScenes([sceneIndex]);
+      if (synthResult) {
+        const buf = synthResult.buffers[sceneIndex] ?? audioBuffersRef.current[sceneIndex];
+        if (buf) durMap[sceneIndex] = buf.duration;
+        updatedProject = {
+          ...project,
+          scenes: project.scenes.map((s) =>
+            synthResult.timingsBySceneId[s.id]
+              ? { ...s, captionTimings: synthResult.timingsBySceneId[s.id] }
+              : s
+          ),
+        };
+        updatedTimeline = computeTimeline(updatedProject, durMap);
+      }
+    } else if (!needsSynth && Math.abs(pitchSemitones - appliedPitch) >= 0.05) {
+      const pitchedBuffers = await applyPitchToCachedScenes(pitchSemitones, [sceneIndex]);
+      if (pitchedBuffers?.[sceneIndex]) {
+        durMap[sceneIndex] = pitchedBuffers[sceneIndex].duration;
+        updatedTimeline = computeTimeline(updatedProject, durMap);
+      }
+    }
+
+    const st = updatedTimeline.scenes[sceneIndex];
+    if (!st) return;
+
+    const segStart = st.startFrame;
+    const segEnd = st.startFrame + st.durationFrames - 1;
+
+    setCurrentFrame(segStart);
+    playingSegmentEndFrameRef.current = segEnd;
+    setPlayingSegmentIndex(sceneIndex);
+    schedulePlaybackFromFrame(segStart, updatedTimeline, undefined, undefined, segEnd);
+    setPlaybackEpoch((e) => e + 1);
+    setIsPlaying(true);
+  };
+
   const handleSeekFrame = (frame: number) => {
     setCurrentFrame(frame);
     if (isPlaying) {
-      schedulePlaybackFromFrame(frame);
+      const segEnd = playingSegmentEndFrameRef.current;
+      if (segEnd !== null && playingSegmentIndex !== null) {
+        const activeSeg = timeline.scenes[playingSegmentIndex];
+        if (!activeSeg || frame < activeSeg.startFrame || frame > segEnd) {
+          playingSegmentEndFrameRef.current = null;
+          setPlayingSegmentIndex(null);
+        }
+      }
+      schedulePlaybackFromFrame(
+        frame,
+        timeline,
+        undefined,
+        undefined,
+        playingSegmentEndFrameRef.current ?? undefined
+      );
       setPlaybackEpoch((e) => e + 1);
     }
   };
 
   const handleReset = () => {
     setIsPlaying(false);
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
     playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setCurrentFrame(0);
@@ -930,7 +1251,13 @@ export function StudioWorkspace() {
       playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
     } else if (isPlaying) {
-      schedulePlaybackFromFrame(currentFrame, timeline, false);
+      schedulePlaybackFromFrame(
+        currentFrame,
+        timeline,
+        false,
+        undefined,
+        playingSegmentEndFrameRef.current ?? undefined
+      );
       setPlaybackEpoch((e) => e + 1);
     }
   };
@@ -938,6 +1265,8 @@ export function StudioWorkspace() {
   const handleVoiceChange = (nextVoice: VoiceName) => {
     setVoiceName(nextVoice);
     setIsPlaying(false);
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
     playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setSceneAudioBase64({});
@@ -967,6 +1296,15 @@ export function StudioWorkspace() {
     }
   };
 
+  const handleFormatFactsToCaptions = () => {
+    setProject((prev) => ({
+      ...prev,
+      scenes: formatFactsIntoSceneCaptions(prev),
+    }));
+    setCaptionStyle((prev) => ({ ...prev, showFactOverlays: true }));
+    setAutosaveStatus('Captions auto-formatted from grounded facts');
+  };
+
   const handleUpdateSceneTransition = (
     idx: number,
     value: VideoTransitionId | 'default'
@@ -993,6 +1331,8 @@ export function StudioWorkspace() {
     e.preventDefault();
     if (!repoInput.trim()) return;
     setIsPlaying(false);
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
     stopActiveAudio();
     setIsLoadingRepo(true);
     setRepoError(null);
@@ -1028,6 +1368,8 @@ export function StudioWorkspace() {
     if (startFrom !== currentFrame) {
       setCurrentFrame(startFrom);
     }
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
     schedulePlaybackFromFrame(startFrom, timeline);
     setPlaybackEpoch((e) => e + 1);
     setIsPlaying(true);
@@ -1036,6 +1378,8 @@ export function StudioWorkspace() {
   const handleExportVideo = async () => {
     if (isExporting) return;
     setIsPlaying(false);
+    setPlayingSegmentIndex(null);
+    playingSegmentEndFrameRef.current = null;
     playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setExportMessage(null);
@@ -1129,7 +1473,8 @@ export function StudioWorkspace() {
             channelName,
             mediaRef.current,
             themeId,
-            transitionId
+            transitionId,
+            captionStyle
           ),
         (ratio, renderedFrame, totalFrames) => {
           const overall = 0.05 + ratio * 0.8;
@@ -1166,7 +1511,8 @@ export function StudioWorkspace() {
           channelName,
           mediaRef.current,
           themeId,
-          transitionId
+          transitionId,
+          captionStyle
         );
         const canvasStream = offscreen.captureStream(FPS);
         const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
@@ -1209,7 +1555,8 @@ export function StudioWorkspace() {
               channelName,
               mediaRef.current,
               themeId,
-              transitionId
+              transitionId,
+              captionStyle
             );
             if (elapsedSec - lastUiUpdate >= 0.35) {
               lastUiUpdate = elapsedSec;
@@ -1538,34 +1885,67 @@ export function StudioWorkspace() {
               </div>
             )}
 
-            {/* Saved output directory status (unboxed typographic links) */}
-            <div className="pt-2 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <span className="font-mono text-slate-400 break-all">
-                out/repo-research/{project.meta.topicName}/
-              </span>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono">
-                {savedOutFiles
-                  .filter((f) => ['facts.md', 'meta.json', 'README.md', 'voice.mp3', 'video.mp4'].includes(f.name))
-                  .map((f) =>
-                    f.exists ? (
-                      <a
-                        key={f.name}
-                        href={`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}&name=${encodeURIComponent(f.name)}${f.name === 'video.mp4' || f.name === 'voice.mp3' ? '&download=1' : ''}`}
-                        download={
-                          f.name === 'video.mp4' || f.name === 'voice.mp3'
-                            ? `${project.meta.topicName}-${f.name}`
-                            : undefined
-                        }
-                        className="text-teal-300 hover:text-teal-200 underline underline-offset-2"
-                      >
-                        {f.name}
-                      </a>
-                    ) : (
-                      <span key={f.name} className="text-slate-600">
-                        {f.name}
-                      </span>
-                    )
-                  )}
+            {/* Saved output directory & 30s Auto-Save bar */}
+            <div className="pt-2 border-t border-slate-800/80 flex flex-col gap-2 text-xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="font-mono text-slate-400 break-all">
+                  out/repo-research/{project.meta.topicName}/
+                </span>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono">
+                  {savedOutFiles
+                    .filter((f) => ['facts.md', 'meta.json', 'README.md', 'voice.mp3', 'video.mp4'].includes(f.name))
+                    .map((f) =>
+                      f.exists ? (
+                        <a
+                          key={f.name}
+                          href={`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}&name=${encodeURIComponent(f.name)}${f.name === 'video.mp4' || f.name === 'voice.mp3' ? '&download=1' : ''}`}
+                          download={
+                            f.name === 'video.mp4' || f.name === 'voice.mp3'
+                              ? `${project.meta.topicName}-${f.name}`
+                              : undefined
+                          }
+                          className="text-teal-300 hover:text-teal-200 underline underline-offset-2"
+                        >
+                          {f.name}
+                        </a>
+                      ) : (
+                        <span key={f.name} className="text-slate-600">
+                          {f.name}
+                        </span>
+                      )
+                    )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/60 text-[11px] text-slate-400">
+                <span className="font-mono tabular-nums">
+                  Auto-saves every 30s
+                  {lastAutosavedAt
+                    ? ` · ${autosaveStatus ?? 'Saved'} at ${new Date(lastAutosavedAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      })}`
+                    : ''}
+                </span>
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => persistAutosaveSnapshot('manual')}
+                    className="inline-flex items-center gap-1 text-teal-300 hover:text-teal-200 font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    <Save className="w-3 h-3" />
+                    Save Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetDraft}
+                    className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-300 font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset Draft
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -2051,6 +2431,141 @@ export function StudioWorkspace() {
                 </div>
               </div>
 
+              {/* Auto-Captioning Engine & Persistent Font Settings */}
+              <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 flex flex-col gap-4 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                      <Type className="w-3.5 h-3.5 text-teal-400" />
+                      Auto-Captioning Engine & Font Settings
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Formats grounded repository facts into styled overlays across all 6 scenes
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCaptionStyle((prev) => ({
+                          ...prev,
+                          showFactOverlays: !prev.showFactOverlays,
+                        }))
+                      }
+                      aria-pressed={captionStyle.showFactOverlays}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        captionStyle.showFactOverlays
+                          ? 'bg-teal-400/15 border-teal-400/60 text-teal-300'
+                          : 'bg-[#0B0F17] border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Fact Overlays: {captionStyle.showFactOverlays ? 'On' : 'Off'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleFormatFactsToCaptions}
+                      disabled={isExporting || project.facts.length === 0}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-teal-400" />
+                      Auto-Format Facts
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-slate-800/80">
+                  {/* Caption Font Size */}
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <label htmlFor="caption-font-size" className="text-slate-300 font-medium">
+                        Font Size
+                      </label>
+                      <span className="font-mono tabular-nums text-teal-300">
+                        {captionStyle.fontSize}px
+                      </span>
+                    </div>
+                    <input
+                      id="caption-font-size"
+                      type="range"
+                      min={26}
+                      max={44}
+                      step={1}
+                      value={captionStyle.fontSize}
+                      onChange={(e) =>
+                        setCaptionStyle((prev) => ({
+                          ...prev,
+                          fontSize: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                    />
+                  </div>
+
+                  {/* Caption Font Weight */}
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs text-slate-300 font-medium">Font Weight</span>
+                    <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#0B0F17] border border-slate-800">
+                      {CAPTION_WEIGHT_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() =>
+                            setCaptionStyle((prev) => ({ ...prev, fontWeight: opt.value }))
+                          }
+                          className={`py-1 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            captionStyle.fontWeight === opt.value
+                              ? 'bg-teal-400 text-slate-950 font-semibold'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {opt.value}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Caption Text Color */}
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-300 font-medium">Overlay Color</span>
+                      <span className="font-mono text-[11px] text-slate-400 uppercase">
+                        {captionStyle.color}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {CAPTION_COLOR_PRESETS.map((preset) => (
+                        <button
+                          key={preset.hex}
+                          type="button"
+                          onClick={() =>
+                            setCaptionStyle((prev) => ({ ...prev, color: preset.hex }))
+                          }
+                          title={preset.label}
+                          aria-label={`Set caption color ${preset.label}`}
+                          className={`w-6 h-6 rounded-md border transition-transform cursor-pointer ${
+                            captionStyle.color.toLowerCase() === preset.hex.toLowerCase()
+                              ? 'border-white scale-110'
+                              : 'border-slate-700 hover:scale-105'
+                          }`}
+                          style={{ backgroundColor: preset.hex }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        value={captionStyle.color}
+                        onChange={(e) =>
+                          setCaptionStyle((prev) => ({ ...prev, color: e.target.value }))
+                        }
+                        aria-label="Custom caption text color"
+                        className="w-7 h-6 p-0 rounded border border-slate-700 bg-transparent cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* 6 Scene Cards */}
               <div className="flex flex-col gap-3">
                 {project.scenes.map((scene, idx) => {
@@ -2058,6 +2573,7 @@ export function StudioWorkspace() {
                   const isCurrent =
                     currentFrame >= st.startFrame &&
                     currentFrame < st.startFrame + st.durationFrames;
+                  const isSegmentPreviewing = isPlaying && playingSegmentIndex === idx;
                   const hasAudio = Boolean(sceneAudioBase64[idx]);
                   const captionChunks = scene.caption
                     .split('|')
@@ -2121,6 +2637,23 @@ export function StudioWorkspace() {
                               <span>Est. timing</span>
                             )}
                           </span>
+                          <button
+                            type="button"
+                            onClick={() => void handlePreviewSegment(idx)}
+                            disabled={isGeneratingAudio || isExporting}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border transition-colors disabled:opacity-50 cursor-pointer ${
+                              isSegmentPreviewing
+                                ? 'border-amber-400 bg-amber-400/15 text-amber-200'
+                                : 'border-slate-700 text-slate-200 hover:bg-slate-800'
+                            }`}
+                          >
+                            {isSegmentPreviewing ? (
+                              <Square className="w-3 h-3 fill-current" />
+                            ) : (
+                              <Play className="w-3 h-3 text-teal-400" />
+                            )}
+                            {isSegmentPreviewing ? 'Stop' : 'Preview'}
+                          </button>
                           <button
                             type="button"
                             onClick={() => synthesizeScenes([idx], undefined, hasAudio)}
@@ -2334,6 +2867,7 @@ export function StudioWorkspace() {
             timeline={timeline}
             currentFrame={currentFrame}
             isPlaying={isPlaying}
+            playingSegmentIndex={playingSegmentIndex}
             isMuted={isMuted}
             isGeneratingAudio={isGeneratingAudio}
             audioProgressLabel={audioProgressLabel}
@@ -2343,9 +2877,11 @@ export function StudioWorkspace() {
             channelName={channelName}
             themeId={themeId}
             transitionId={transitionId}
+            captionStyle={captionStyle}
             hasAllAudio={hasAllAudio}
             mediaVersion={mediaTick}
             onTogglePlay={handleTogglePlay}
+            onPreviewSegment={(sceneIdx) => void handlePreviewSegment(sceneIdx)}
             onSeekFrame={handleSeekFrame}
             onReset={handleReset}
             onToggleMute={handleToggleMute}
